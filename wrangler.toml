@@ -21,5 +21,8 @@ run_worker_first = ["/api/*"]
 binding = "STATE_KV"
 id = "8d6b8de5f27b4ef993aff55bfe8af090"
 
+[vars]
+ALLOWED_ORIGINS = "https://read-to-speak.majlis-chat-sgo7.workers.dev"
+
 [observability]
 enabled = true
