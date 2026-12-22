@@ -18,6 +18,7 @@ import {
   scheduleReview, scoreLesson, ACHIEVEMENTS, streak,
 } from "../../shared/logic.js";
 import { defaultState, type UserState } from "../../shared/types.js";
+import { resolveDictionaryQuery, type FetchFn } from "../../shared/dictapi.js";
 
 /* Minimal structural types — avoids a @cloudflare/workers-types dependency. */
 export interface KVLike {
@@ -85,6 +86,7 @@ const fallbackKV = new MemoryKV();
 export interface WorkerOptions {
   kv?: KVLike;
   rateLimit?: { max: number; windowMs: number };
+  fetchFn?: FetchFn;
 }
 
 export function createWorkerHandler(opts: WorkerOptions = {}) {
@@ -184,6 +186,22 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
         return json({ state: s, streak: streak(s.activity), achievements: ACHIEVEMENTS.map(a => ({ id: a.id, titleAr: a.titleAr, unlocked: a.test(s) })) });
       }
 
+      /* Online dictionary proxy: dictionaryapi.dev + translation fallback,
+         cached in KV; local banks stay as frontend offline fallback. */
+      if (method === "GET" && path === "/api/dictionary") {
+        const limited = rateLimited(); if (limited) return limited;
+        const uid = requireUser(); if (uid instanceof Response) return uid;
+        const q = (url.searchParams.get("q") ?? "").trim();
+        if (!q || q.length > 60) return err(400, "اكتب كلمة للبحث في القاموس.");
+        const fetchFn = opts.fetchFn ?? ((u: string, init?: any) => fetch(u, init));
+        const out = await resolveDictionaryQuery(q, fetchFn, kv);
+        if ("error" in out)
+          return err(out.error === "not_found" ? 404 : 502,
+            out.error === "not_found" ? "الكلمة مش موجودة في القاموس الأونلاين." : "القاموس الأونلاين مش متاح دلوقتي، جرّب تاني.",
+            out.error === "not_found" ? "DICT_NOT_FOUND" : "DICT_UNAVAILABLE");
+        return json({ entry: out.entry, cached: out.cached, provider: "dictionaryapi.dev" });
+      }
+
       /* C1: translate/evaluate/chat are local rule-based — always available. */
       if (method === "POST" && path === "/api/translate") {
         const limited = rateLimited(); if (limited) return limited;
@@ -206,7 +224,7 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
           touch(s, 2);
         }
         await save(uid, s);
-        return json({ vocab: s.vocab }, 201);
+        return json({ vocab: s.vocab, state: s }, 201);
       }
       const vocabMatch = path.match(/^\/api\/vocab\/([^/]+)$/);
       if (method === "DELETE" && vocabMatch) {

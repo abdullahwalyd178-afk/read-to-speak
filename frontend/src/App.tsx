@@ -1,9 +1,9 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { BOOKS, LESSONS, DICTIONARY } from "../../shared/content";
 import { WEEKLY_CHALLENGE } from "../../shared/practice";
 import { PlacementSession, validateEnglishAnswer, streak } from "../../shared/logic";
 import { defaultState, type Lesson, type UserState } from "../../shared/types";
-import { api } from "./api";
+import { api, mergeSavedVocab } from "./api";
 import { useSpeech, useRecognition } from "./speech";
 // Code splitting by screen: practice/stats/settings load on demand.
 const Practice = lazy(() => import("./screens").then(m => ({ default: m.Practice })));
@@ -22,14 +22,25 @@ export default function App() {
   const [state, setState] = useState<UserState>(defaultState());
   const [ach, setAch] = useState<any[]>([]);
   const [lesson, setLesson] = useState<Lesson | null>(null);
-  const [msg, setMsg] = useState("");
+  const [msg, setMsg] = useState<{ text: string; kind: "success" | "error" } | null>(null);
+  // Words saved this session: KV reads can lag the write, so a refetch must
+  // not wipe them from the UI before the server snapshot catches up.
+  const savedWords = useRef<Set<string>>(new Set());
+  const notify = (text: string, kind: "success" | "error" = "error") => setMsg({ text, kind });
+  const applySavedState = (d: any, word?: string) => {
+    if (word) savedWords.current.add(word.toLowerCase());
+    if (d?.state) setState(prev => ({ ...d.state, vocab: mergeSavedVocab(d.state.vocab, prev.vocab, savedWords.current) }));
+    else if (d?.vocab) setState(prev => ({ ...prev, vocab: mergeSavedVocab(d.vocab, prev.vocab, savedWords.current) }));
+  };
   const [loading, setLoading] = useState(true);
   const [lessonDirty, setLessonDirty] = useState(false);
   const speech = useSpeech(state.settings.audioRate);
 
   const refresh = async () => {
-    try { const d = await api.state(); setState(d.state); setAch(d.achievements); }
-    catch (e: any) { setMsg(e?.message ?? "مش قادر أوصل للسيرفر — شغّل الباك إند وحاول تاني"); }
+    try { const d = await api.state();
+      setState(prev => ({ ...d.state, vocab: mergeSavedVocab(d.state.vocab, prev.vocab, savedWords.current) }));
+      setAch(d.achievements); }
+    catch (e: any) { notify(e?.message ?? "مش قادر أوصل للسيرفر — شغّل الباك إند وحاول تاني"); }
     setLoading(false);
   };
   useEffect(() => { refresh(); }, []);
@@ -49,26 +60,28 @@ export default function App() {
           <span className="chip">📚 {done}/48 درس</span>
         </div>
       </header>
-      <div role="status" aria-live="polite" className="sr-status">{msg}</div>
-      {msg && <p className="banner" role="alert">{msg} <button onClick={() => { setMsg(""); refresh(); }}>إعادة المحاولة</button></p>}
+      <div role="status" aria-live="polite" className="sr-status">{msg?.text ?? ""}</div>
+      {msg && <p className={`banner ${msg.kind}`} role="alert">{msg.text}
+        {msg.kind === "error" && <button onClick={() => { setMsg(null); refresh(); }}>إعادة المحاولة</button>}
+        <button aria-label="إغلاق التنبيه" onClick={() => setMsg(null)}>✕</button></p>}
       {loading ? <p className="card">جارٍ التحميل…</p> : lesson
-        ? <LessonView lesson={lesson} state={state} speech={speech} setDirty={setLessonDirty} back={() => { speech.stop(); setLesson(null); setLessonDirty(false); refresh(); }} notify={setMsg} />
+        ? <LessonView lesson={lesson} state={state} speech={speech} setDirty={setLessonDirty} back={() => { speech.stop(); setLesson(null); setLessonDirty(false); refresh(); }} notify={notify} applySavedState={applySavedState} />
         : <>
           {tab === "home" && <Home state={state} done={done} due={due.length} todayCount={todayCount}
-            open={setLesson} go={setTab} refresh={refresh} notify={setMsg} />}
+            open={setLesson} go={setTab} refresh={refresh} notify={notify} applySavedState={applySavedState} />}
           {tab === "path" && <Path state={state} open={setLesson} />}
-          {tab === "vocab" && <Vocab state={state} refresh={refresh} speech={speech} notify={setMsg} />}
+          {tab === "vocab" && <Vocab state={state} refresh={refresh} speech={speech} notify={notify} applySavedState={applySavedState} />}
           <Suspense fallback={<p className="card">جارٍ التحميل…</p>}>
-          {tab === "practice" && <Practice state={state} refresh={refresh} speech={speech} notify={setMsg} />}
+          {tab === "practice" && <Practice state={state} refresh={refresh} speech={speech} notify={notify} applySavedState={applySavedState} />}
           {tab === "stats" && <Stats state={state} ach={ach} />}
-          {tab === "settings" && <Settings state={state} refresh={refresh} notify={setMsg} />}
+          {tab === "settings" && <Settings state={state} refresh={refresh} notify={notify} applySavedState={applySavedState} />}
           </Suspense>
         </>}
       <nav aria-label="التنقل الرئيسي">
         {([["home","🏠 الرئيسية"],["path","🗺️ المسار"],["vocab","🃏 كلماتي"],["practice","🏋️ تدريب"],["stats","📊 إحصائيات"],["settings","⚙️ إعدادات"]] as [Tab,string][]).map(([t,l]) =>
           <button key={t} aria-current={tab===t} className={tab===t?"active":""} onClick={() => {
             if (lesson && lessonDirty && !window.confirm("عندك إجابات لسه ما اتحفظتش في الدرس (مسودة محفوظة على جهازك). تخرج؟")) return;
-            speech.stop(); setLesson(null); setLessonDirty(false); setTab(t);
+            speech.stop(); setLesson(null); setLessonDirty(false); setTab(t); if (t === "vocab" || t === "stats") refresh();
           }}>{l}</button>)}
       </nav>
     </div>
@@ -126,9 +139,13 @@ function Path({ state, open }: any) {
   </main>;
 }
 
-function LessonView({ lesson, state, speech, back, notify, setDirty }: any) {
+function LessonView({ lesson, state, speech, back, notify, setDirty, applySavedState }: any) {
   const draftKey = `draft:${lesson.id}`;
-  const savedDraft = (() => { try { return JSON.parse(localStorage.getItem(draftKey) ?? "null"); } catch { return null; } })();
+  const savedDraft = (() => { try { const d = JSON.parse(localStorage.getItem(draftKey) ?? "null");
+    // Only a draft with actual answers counts — an empty autosaved shell must
+    // not trigger the "resumed draft" banner on first open.
+    const nonEmpty = d && (Object.keys(d.mcq ?? {}).length > 0 || (d.answers ?? []).some((a: string) => a?.trim()));
+    return nonEmpty ? d : null; } catch { return null; } })();
   const [word, setWord] = useState<any>(null);
   const [mcq, setMcq] = useState<Record<number, number>>(savedDraft?.mcq ?? {});
   const [answers, setAnswers] = useState<string[]>(savedDraft?.answers ?? ["", "", ""]);
@@ -153,8 +170,10 @@ function LessonView({ lesson, state, speech, back, notify, setDirty }: any) {
   useEffect(() => {
     if (result) return;
     const t = setTimeout(() => {
-      try { localStorage.setItem(draftKey, JSON.stringify({ mcq, answers })); }
-      catch { /* QuotaExceededError / private mode: draft just won't persist */ }
+      try {
+        if (Object.keys(mcq).length === 0 && !answers.some(a => a.trim())) localStorage.removeItem(draftKey);
+        else localStorage.setItem(draftKey, JSON.stringify({ mcq, answers }));
+      } catch { /* QuotaExceededError / private mode: draft just won't persist */ }
     }, 400);
     return () => clearTimeout(t);
   }, [mcq, answers, result, draftKey]);
@@ -189,7 +208,11 @@ function LessonView({ lesson, state, speech, back, notify, setDirty }: any) {
     catch (e: any) { setWord({ word: clean, meaningAr: DICTIONARY[clean] ?? e?.message ?? "مش موجودة في القاموس", example: "" }); }
   };
   const save = async () => {
-    try { await api.saveWord({ ...word, level: lesson.level }); notify(`اتحفظت كلمة ${word.word} للمراجعة`); }
+    try { const d = await api.saveWord({ ...word, level: lesson.level });
+      // Use the authoritative state from the save response immediately —
+      // a refetch can hit a stale KV read and hide the word again.
+      applySavedState?.(d, word.word);
+      notify(`اتحفظت كلمة ${word.word} للمراجعة ✅ هتلاقيها في «كلماتي»`, "success"); }
     catch (e: any) { notify(e?.message ?? "ما اتحفظتش، حاول تاني"); }
   };
   const evaluate = async (i: number) => {
@@ -215,7 +238,7 @@ function LessonView({ lesson, state, speech, back, notify, setDirty }: any) {
       const d = await api.complete(lesson.id, mcqAnswers, answers);
       localStorage.removeItem(draftKey); // H1: draft cleared on completion
       setResult(d); setFeedback(d.speaking);
-      notify(`خلصت الدرس 🎉 نتيجتك الحقيقية ${d.score}% (+${d.xpEarned} XP)`);
+      notify(`خلصت الدرس 🎉 نتيجتك الحقيقية ${d.score}% (+${d.xpEarned} XP)`, "success");
     } catch (e: any) { notify(e?.message ?? "إنهاء الدرس ما كملش، إجاباتك محفوظة كمسودة"); }
     setFinishing(false);
   };
@@ -324,7 +347,7 @@ function LessonView({ lesson, state, speech, back, notify, setDirty }: any) {
   </main>;
 }
 
-function Vocab({ state, refresh, speech, notify }: any) {
+function Vocab({ state, refresh, speech, notify, onDeleted }: any) {
   const [q, setQ] = useState(""); const [level, setLevel] = useState("all");
   const [flipped, setFlipped] = useState<string | null>(null);
   const list = state.vocab.filter((w: any) =>
@@ -346,7 +369,7 @@ function Vocab({ state, refresh, speech, notify }: any) {
           <button aria-label={`نطق ${w.word}`} onClick={() => speech.play(w.word)}>🔊</button>
           {[["نسيت",0],["صعبة",1],["عرفتها",2]].map(([l,g]: any) =>
             <button key={g} onClick={async () => { try { await api.review(w.word, g); refresh(); } catch (e: any) { notify(e?.message ?? "المراجعة ما اتحفظتش، حاول تاني"); } }}>{l}</button>)}
-          <button aria-label={`حذف ${w.word}`} onClick={async () => { try { await api.deleteWord(w.word); refresh(); } catch (e: any) { notify(e?.message ?? "الحذف ما كملش، حاول تاني"); } }}>🗑</button>
+          <button aria-label={`حذف ${w.word}`} onClick={async () => { try { await api.deleteWord(w.word); onDeleted?.(w.word); refresh(); } catch (e: any) { notify(e?.message ?? "الحذف ما كملش، حاول تاني"); } }}>🗑</button>
         </div>
         <small>المراجعة الجاية: {new Date(w.dueAt).toLocaleDateString("ar-EG")}</small>
       </div>)}</div>

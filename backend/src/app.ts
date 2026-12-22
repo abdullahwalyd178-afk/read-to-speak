@@ -7,6 +7,7 @@ import {
   scheduleReview, scoreLesson, ACHIEVEMENTS, streak,
 } from "../../shared/logic.js";
 import type { StateRepository } from "./store.js";
+import { resolveDictionaryQuery, type FetchFn } from "../../shared/dictapi.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -20,7 +21,7 @@ const defaultCode = (status: number) =>
 const logError = (req: Request, status: number, code: string) =>
   console.error(JSON.stringify({ ts: new Date().toISOString(), route: req.path, method: req.method, status, code }));
 
-export interface AppOptions { rateLimit?: { max: number; windowMs: number } }
+export interface AppOptions { rateLimit?: { max: number; windowMs: number }; fetchFn?: FetchFn }
 
 /** Evict rate-limit buckets whose hits have all expired (prevents unbounded growth). */
 export function pruneRateLimitBuckets(buckets: Map<string, number[]>, windowMs: number, now = Date.now()): number {
@@ -104,6 +105,22 @@ export function createApp(store: StateRepository, opts: AppOptions = {}) {
 
   /* C1: translate/evaluate/chat are local rule-based — always available,
      honest "not in dictionary" degradation instead of a dead feature. */
+  const dictCache = new Map<string, string>();
+  app.get("/api/dictionary", rateLimit, async (req, res) => {
+    const uid = requireUser(req, res); if (!uid) return;
+    const q = String(req.query.q ?? "").trim();
+    if (!q || q.length > 60) return err(res, 400, "اكتب كلمة للبحث في القاموس.");
+    const fetchFn = opts.fetchFn ?? ((u: string, init?: any) => fetch(u, init));
+    const out = await resolveDictionaryQuery(q, fetchFn, {
+      get: async k => dictCache.get(k) ?? null,
+      put: async (k, v) => { dictCache.set(k, v); },
+    });
+    if ("error" in out)
+      return err(res, out.error === "not_found" ? 404 : 502,
+        out.error === "not_found" ? "الكلمة مش موجودة في القاموس الأونلاين." : "القاموس الأونلاين مش متاح دلوقتي، جرّب تاني.",
+        out.error === "not_found" ? "DICT_NOT_FOUND" : "DICT_UNAVAILABLE");
+    res.json({ entry: out.entry, cached: out.cached, provider: "dictionaryapi.dev" });
+  });
   app.post("/api/translate", rateLimit, (req, res) => {
     const v = validateText(req.body?.word, 60);
     if (!v.ok) return err(res, 400, v.error!);
@@ -123,7 +140,7 @@ export function createApp(store: StateRepository, opts: AppOptions = {}) {
       s.vocab.push({ word: v.value.toLowerCase(), meaningAr: String(req.body?.meaningAr ?? "").slice(0, 200), example: String(req.body?.example ?? "").slice(0, 300), level: ["A2","B1","B2","C1"].includes(req.body?.level) ? req.body.level : "B1", ...sched, reviews: 0 });
       touch(s, 2);
     }
-    store.save(uid, s); res.status(201).json({ vocab: s.vocab });
+    store.save(uid, s); res.status(201).json({ vocab: s.vocab, state: s });
   });
   app.delete("/api/vocab/:word", (req, res) => {
     const uid = requireUser(req, res); if (!uid) return;

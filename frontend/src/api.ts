@@ -67,4 +67,18 @@ export const api = {
   settings: (b: any) => call<any>("/api/settings", { method: "POST", body: JSON.stringify(b) }),
   chat: (b: any) => call<any>("/api/chat", { method: "POST", body: JSON.stringify(b) }),
   translate: (word: string) => call<any>("/api/translate", { method: "POST", body: JSON.stringify({ word }) }),
+  dictionary: (q: string) => call<any>(`/api/dictionary?q=${encodeURIComponent(q)}`),
 };
+
+/**
+ * KV is eventually consistent: a state refetch right after saving a word can
+ * return the pre-save snapshot and would wipe the just-saved word from the UI.
+ * Words saved this session (tracked by the caller) are merged back in until a
+ * server snapshot confirms them. Deleted words are removed from the tracked
+ * set by the caller, so they are never resurrected.
+ */
+export function mergeSavedVocab<T extends { word: string }>(serverVocab: T[], localVocab: T[], savedThisSession: ReadonlySet<string>): T[] {
+  const serverWords = new Set(serverVocab.map(w => w.word));
+  const pending = localVocab.filter(w => savedThisSession.has(w.word) && !serverWords.has(w.word));
+  return pending.length ? [...serverVocab, ...pending] : serverVocab;
+}
