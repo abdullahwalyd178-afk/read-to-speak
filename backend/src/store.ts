@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { defaultState, type UserState } from "../../shared/types.js";
 
@@ -15,29 +15,36 @@ export interface StateRepository {
 type DbShape = { users: Record<string, UserState> };
 
 export class JsonStore implements StateRepository {
+  private cache: DbShape | null = null;
   constructor(private file = process.env.DATA_FILE ?? "data/state.json") {}
   private readAll(): DbShape {
+    if (this.cache) return this.cache;
     try {
       if (existsSync(this.file)) {
         const raw = JSON.parse(readFileSync(this.file, "utf8"));
-        if (raw && typeof raw === "object" && raw.users) return raw as DbShape;
+        if (raw && typeof raw === "object" && raw.users) return (this.cache = raw as DbShape);
         // Legacy single-state file: park it under "legacy" instead of leaking
         // it to every new visitor.
         if (raw && typeof raw === "object" && "completed" in raw)
-          return { users: { legacy: { ...defaultState(), ...raw } } };
+          return (this.cache = { users: { legacy: { ...defaultState(), ...raw } } });
       }
     } catch { /* corrupted file -> start clean rather than crash */ }
-    return { users: {} };
+    return (this.cache = { users: {} });
   }
   load(userId: string): UserState {
     const s = this.readAll().users[userId];
     return s ? { ...defaultState(), ...structuredClone(s) } : defaultState();
   }
   save(userId: string, s: UserState) {
-    const db = this.readAll();
-    db.users[userId] = s;
+    const db: DbShape = structuredClone(this.readAll());
+    db.users[userId] = structuredClone(s);
     mkdirSync(dirname(this.file), { recursive: true });
-    writeFileSync(this.file, JSON.stringify(db, null, 2));
+    // Atomic write: temp file in the same directory + rename, so a crash
+    // mid-write can never leave a truncated state.json behind.
+    const tmp = `${this.file}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(tmp, JSON.stringify(db, null, 2));
+    renameSync(tmp, this.file);
+    this.cache = db; // cache stays in sync with disk after a successful write
   }
 }
 

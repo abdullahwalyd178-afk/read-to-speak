@@ -22,9 +22,34 @@ const logError = (req: Request, status: number, code: string) =>
 
 export interface AppOptions { rateLimit?: { max: number; windowMs: number } }
 
+/** Evict rate-limit buckets whose hits have all expired (prevents unbounded growth). */
+export function pruneRateLimitBuckets(buckets: Map<string, number[]>, windowMs: number, now = Date.now()): number {
+  let removed = 0;
+  for (const [key, hits] of buckets) {
+    const fresh = hits.filter(t => now - t < windowMs);
+    if (!fresh.length) { buckets.delete(key); removed++; }
+    else if (fresh.length !== hits.length) buckets.set(key, fresh);
+  }
+  return removed;
+}
+
+/** CORS allowlist from ALLOWED_ORIGINS (comma-separated); localhost only outside production. */
+export function isOriginAllowed(origin: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!origin) return true; // same-origin / non-browser clients
+  const allowed = (env.ALLOWED_ORIGINS ?? "").split(",").map(o => o.trim()).filter(Boolean);
+  if (allowed.includes(origin)) return true;
+  if (env.NODE_ENV !== "production" && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return true;
+  return false;
+}
+
 export function createApp(store: StateRepository, opts: AppOptions = {}) {
   const app = express();
-  app.use(cors());
+  app.use(cors({ origin: (origin, cb) => cb(null, isOriginAllowed(origin)) }));
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    next();
+  });
   app.use(express.json({ limit: "256kb" }));
   const today = () => new Date().toISOString().slice(0, 10);
   const touch = (s: any, xp = 0) => { s.activity[today()] = (s.activity[today()] ?? 0) + 1; s.xp += xp; };
@@ -43,6 +68,9 @@ export function createApp(store: StateRepository, opts: AppOptions = {}) {
   /* C1: simple in-memory rate limiter for the expensive local endpoints. */
   const rl = opts.rateLimit ?? { max: 120, windowMs: 60_000 };
   const buckets = new Map<string, number[]>();
+  // Periodic eviction so expired keys don't leak memory forever.
+  const pruneTimer = setInterval(() => pruneRateLimitBuckets(buckets, rl.windowMs), rl.windowMs);
+  pruneTimer.unref?.();
   const rateLimit = (req: Request, res: Response, next: NextFunction) => {
     const key = `${req.header("x-anon-id") ?? req.ip}:${req.path}`;
     const now = Date.now();
@@ -99,7 +127,7 @@ export function createApp(store: StateRepository, opts: AppOptions = {}) {
   });
   app.delete("/api/vocab/:word", (req, res) => {
     const uid = requireUser(req, res); if (!uid) return;
-    const s = store.load(uid); s.vocab = s.vocab.filter(w => w.word !== req.params.word);
+    const s = store.load(uid); s.vocab = s.vocab.filter(w => w.word !== req.params.word.toLowerCase());
     store.save(uid, s); res.json({ vocab: s.vocab });
   });
   app.post("/api/vocab/review", (req, res) => {

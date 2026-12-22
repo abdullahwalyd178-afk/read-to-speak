@@ -79,22 +79,62 @@ export function useSpeech(rate = 1) {
   return { status, wordIndex, progress, noEnglishVoice, play, restart, seek, pause, resume, stop };
 }
 
-export function useRecognition(onText: (t: string) => void, onError?: (msg: string) => void) {
+export interface RecognitionOptions { continuous?: boolean }
+
+/**
+ * Speech recognition bound to the speaking question the user pressed.
+ * `activeIndex` is the currently active question (0/1/2); `start(index)`
+ * overrides it explicitly so a click never writes into answers[0] by mistake.
+ * Continuous mode keeps listening (long IELTS answers) until stop()/abort();
+ * each final chunk is delivered via onText(text, index). Cleanup on unmount.
+ */
+export function useRecognition(
+  onText: (t: string, index: number) => void,
+  onError?: (msg: string) => void,
+  activeIndex = 0,
+  options: RecognitionOptions = {},
+) {
   const [listening, setListening] = useState(false);
+  const [recordingIndex, setRecordingIndex] = useState(activeIndex);
+  const recRef = useRef<any>(null);
+  const activeRef = useRef(activeIndex); activeRef.current = activeIndex;
+  const onTextRef = useRef(onText); onTextRef.current = onText;
+  const onErrorRef = useRef(onError); onErrorRef.current = onError;
   const supported = typeof window !== "undefined" && ("SpeechRecognition" in window || "webkitSpeechRecognition" in window);
-  const start = () => {
-    if (!supported) { onError?.("المتصفح ده مش بيدعم التسجيل الصوتي — اكتب إجابتك."); return; }
+
+  const stop = () => { try { recRef.current?.stop(); } catch { /* already stopped */ } };
+  const abort = () => {
+    try { recRef.current?.abort(); } catch { /* already stopped */ }
+    recRef.current = null; setListening(false);
+  };
+  // Automatic cleanup on unmount: never leave the mic running.
+  useEffect(() => () => { try { recRef.current?.abort(); } catch { /* noop */ } recRef.current = null; }, []);
+
+  const start = (index: number = activeRef.current, opts: RecognitionOptions = {}) => {
+    if (!supported) { onErrorRef.current?.("المتصفح ده مش بيدعم التسجيل الصوتي — اكتب إجابتك."); return; }
+    abort(); // single session: kill any previous recognizer first
     const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    const rec = new SR(); rec.lang = "en-US"; rec.interimResults = false;
-    rec.onresult = (e: any) => onText(e.results[0][0].transcript);
-    rec.onend = () => setListening(false);
+    const rec = new SR();
+    rec.lang = "en-US";
+    rec.continuous = opts.continuous ?? options.continuous ?? false;
+    rec.interimResults = false;
+    setRecordingIndex(index);
+    rec.onresult = (e: any) => {
+      for (let i = e.resultIndex ?? 0; i < e.results.length; i++) {
+        if (e.results[i].isFinal) onTextRef.current(e.results[i][0].transcript, index);
+      }
+    };
+    rec.onend = () => { if (recRef.current === rec) { recRef.current = null; setListening(false); } };
     rec.onerror = (e: any) => {
-      setListening(false);
-      onError?.(e?.error === "not-allowed"
+      if (recRef.current === rec) { recRef.current = null; setListening(false); }
+      if (e?.error === "aborted") return; // manual abort is not an error
+      onErrorRef.current?.(e?.error === "not-allowed"
         ? "المتصفح منع استخدام المايك. اسمح بالمايك من إعدادات المتصفح، أو اكتب إجابتك."
         : "التسجيل ما كملش — جرّب تاني أو اكتب إجابتك.");
     };
-    setListening(true); rec.start();
+    recRef.current = rec;
+    setListening(true);
+    try { rec.start(); } catch { recRef.current = null; setListening(false); onErrorRef.current?.("التسجيل ما بدأش — جرّب تاني أو اكتب إجابتك."); }
   };
-  return { listening, supported, start };
+  return { listening, supported, start, stop, abort, recordingIndex };
 }

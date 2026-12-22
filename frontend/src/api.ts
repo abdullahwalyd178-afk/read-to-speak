@@ -9,7 +9,7 @@ export function anonId(): string {
       const r = (Math.random() * 16) | 0;
       return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
     });
-    localStorage.setItem(KEY, id);
+    try { localStorage.setItem(KEY, id); } catch { /* private mode / quota: id lives for this session */ }
   }
   return id;
 }
@@ -21,13 +21,18 @@ export class ApiError extends Error {
   }
 }
 
+/** Merge caller headers WITHOUT letting them override Content-Type / x-anon-id. */
+export function buildHeaders(initHeaders?: HeadersInit, id: string = anonId()): Headers {
+  const headers = new Headers(initHeaders);
+  headers.set("Content-Type", "application/json");
+  headers.set("x-anon-id", id);
+  return headers;
+}
+
 async function call<T>(path: string, init?: RequestInit, attempt = 0): Promise<T> {
   let r: Response;
   try {
-    r = await fetch(path, {
-      headers: { "Content-Type": "application/json", "x-anon-id": anonId() },
-      ...init,
-    });
+    r = await fetch(path, { ...init, headers: buildHeaders(init?.headers) });
   } catch {
     // Network loss (status 0): retry GETs once, never blind-retry writes.
     if (attempt === 0 && (!init?.method || init.method === "GET") && shouldRetry(0))

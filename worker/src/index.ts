@@ -27,6 +27,8 @@ export interface KVLike {
 export interface WorkerEnv {
   STATE_KV?: KVLike;
   ASSETS?: { fetch(request: Request): Promise<Response> };
+  /** Comma-separated CORS allowlist (parity with backend ALLOWED_ORIGINS). */
+  ALLOWED_ORIGINS?: string;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -39,8 +41,31 @@ const defaultCode = (status: number) =>
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*" },
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+    },
   });
+
+/** CORS: only origins in ALLOWED_ORIGINS get an allow-origin header.
+ *  Same-origin requests (the normal workers.dev deployment) need none. */
+export function allowedOrigin(origin: string | null, env: WorkerEnv = {}): string | null {
+  if (!origin) return null;
+  const allowed = (env.ALLOWED_ORIGINS ?? "").split(",").map(o => o.trim()).filter(Boolean);
+  return allowed.includes(origin) ? origin : null;
+}
+
+/** Evict expired rate-limit buckets (parity with backend pruneRateLimitBuckets). */
+export function pruneRateLimitBuckets(buckets: Map<string, number[]>, windowMs: number, now = Date.now()): number {
+  let removed = 0;
+  for (const [key, hits] of buckets) {
+    const fresh = hits.filter(t => now - t < windowMs);
+    if (!fresh.length) { buckets.delete(key); removed++; }
+    else if (fresh.length !== hits.length) buckets.set(key, fresh);
+  }
+  return removed;
+}
 
 const err = (status: number, message: string, code?: string, retryAfter?: number): Response =>
   json({ error: { status, code: code ?? defaultCode(status), message, ...(retryAfter ? { retryAfter } : {}) } }, status);
@@ -68,10 +93,11 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
      and counters reset when an isolate is recycled) — same limitation the
      Express version documents for a single process. */
   const buckets = new Map<string, number[]>();
+  let lastPrune = 0;
   const today = () => new Date().toISOString().slice(0, 10);
   const touch = (s: UserState, xp = 0) => { s.activity[today()] = (s.activity[today()] ?? 0) + 1; s.xp += xp; };
 
-  return async function handle(request: Request, env: WorkerEnv = {}): Promise<Response> {
+  const handle = async function (request: Request, env: WorkerEnv = {}): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method.toUpperCase();
@@ -86,7 +112,6 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
       return new Response(null, {
         status: 204,
         headers: {
-          "access-control-allow-origin": "*",
           "access-control-allow-methods": "GET,POST,DELETE,OPTIONS",
           "access-control-allow-headers": "content-type,x-anon-id",
         },
@@ -115,6 +140,7 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
     const rateLimited = (): Response | null => {
       const key = `${request.headers.get("x-anon-id") ?? "anon"}:${path}`;
       const now = Date.now();
+      if (now - lastPrune >= rl.windowMs) { lastPrune = now; pruneRateLimitBuckets(buckets, rl.windowMs, now); }
       const hits = (buckets.get(key) ?? []).filter(t => now - t < rl.windowMs);
       if (hits.length >= rl.max) {
         const retryAfter = Math.max(1, Math.ceil((rl.windowMs - (now - hits[0])) / 1000));
@@ -186,7 +212,7 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
       if (method === "DELETE" && vocabMatch) {
         const uid = requireUser(); if (uid instanceof Response) return uid;
         const s = await load(uid);
-        s.vocab = s.vocab.filter(w => w.word !== decodeURIComponent(vocabMatch[1]));
+        s.vocab = s.vocab.filter(w => w.word !== decodeURIComponent(vocabMatch[1]).toLowerCase());
         await save(uid, s);
         return json({ vocab: s.vocab });
       }
@@ -309,6 +335,17 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
       logError(path, method, 500, "SERVER_ERROR");
       return err(500, "خطأ من السيرفر مش منك. حاول تاني بعد شوية.");
     }
+  };
+
+  return async function (request: Request, env: WorkerEnv = {}): Promise<Response> {
+    const res = await handle(request, env);
+    const headers = new Headers(res.headers);
+    headers.set("x-content-type-options", "nosniff");
+    headers.set("referrer-policy", "no-referrer");
+    const origin = allowedOrigin(request.headers.get("origin"), env);
+    if (origin) headers.set("access-control-allow-origin", origin);
+    else headers.delete("access-control-allow-origin");
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
   };
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { LESSONS } from "../../shared/content";
 import { GRAMMAR_DRILLS, PHRASALS, IDIOMS, ACADEMIC, MINIMAL_PAIRS, WORD_STRESS, IELTS, WRITING_TASKS } from "../../shared/practice";
 import { validateText, validateEnglishAnswer, streak } from "../../shared/logic";
@@ -11,7 +11,29 @@ export function Practice({ state, refresh, speech, notify }: any) {
   const [ieltsResult, setIeltsResult] = useState<any>(null); const [timer, setTimer] = useState(0);
   const [writing, setWriting] = useState(0); const [writingText, setWritingText] = useState(""); const [writingFb, setWritingFb] = useState<any>(null);
   const [dict, setDict] = useState(""); const [dictFb, setDictFb] = useState("");
-  const sentence = LESSONS[12].passage.split(". ")[0] + ".";
+  const [dictIdx, setDictIdx] = useState(12);
+  const sentence = LESSONS[dictIdx % LESSONS.length].passage.split(". ")[0] + ".";
+  const nextSentence = () => { // random other lesson's first sentence
+    let n = dictIdx; while (n === dictIdx) n = Math.floor(Math.random() * LESSONS.length);
+    setDictIdx(n); setDict(""); setDictFb("");
+  };
+  const [ieltsQ, setIeltsQ] = useState(0);
+  const ieltsQuestions = IELTS[`part${ieltsPart}` as const];
+  const timerStartedAt = useRef<number | null>(null);
+  const timerTotal = useRef(0);
+  const startTimer = () => {
+    timerTotal.current = ieltsPart === 2 ? 120 : 60;
+    timerStartedAt.current = Date.now();
+    setTimer(timerTotal.current);
+  };
+  /** Actual seconds spent answering (timer elapsed), else the part's nominal duration. */
+  const elapsedSeconds = () => timerStartedAt.current
+    ? Math.max(1, Math.min(timerTotal.current, Math.round((Date.now() - timerStartedAt.current) / 1000)))
+    : (ieltsPart === 2 ? 120 : 60);
+  const ieltsRec = useRecognition(
+    t => setIeltsText(prev => (prev ? `${prev} ${t}` : t)),
+    msg => notify(msg), 0, { continuous: true },
+  );
   const d = GRAMMAR_DRILLS[drill % GRAMMAR_DRILLS.length];
   useEffect(() => { if (!timer) return; const t = setInterval(() => setTimer(s => Math.max(0, s - 1)), 1000); return () => clearInterval(t); }, [timer > 0]);
   return <main><h2>🏋️ مركز التدريب</h2>
@@ -23,7 +45,8 @@ export function Practice({ state, refresh, speech, notify }: any) {
       {picked !== null && <p aria-live="polite">{picked === d.answer ? "✅ صح!" : "❌ غلط"} — {d.explainAr}</p>}
       <button onClick={() => { setDrill(drill + 1); setPicked(null); }}>السؤال الجاي ←</button></section>
     <section className="card"><h3>🎧 إملاء استماع</h3>
-      <button onClick={() => speech.play(sentence)}>▶ اسمع الجملة</button>
+      <div className="controls"><button onClick={() => speech.play(sentence)}>▶ اسمع الجملة</button>
+      <button onClick={nextSentence}>🔀 جملة أخرى</button></div>
       <textarea dir="ltr" aria-label="اكتب اللي سمعته" value={dict} onChange={e => setDict(e.target.value)} rows={2} placeholder="Type what you hear…" />
       <button className="primary" onClick={() => {
         const a = sentence.toLowerCase().replace(/[^a-z ]/g, "").split(/\s+/);
@@ -39,7 +62,7 @@ export function Practice({ state, refresh, speech, notify }: any) {
     </div></section>
     <section className="card"><h3>🎓 مفردات أكاديمية</h3><div className="grid">
       {ACADEMIC.map(a => <div key={a.id} className="vocab-card static"><b dir="ltr">{a.word}</b><span>{a.meaningAr}</span>
-        <button onClick={async () => { await api.saveWord({ word: a.word, meaningAr: a.meaningAr, example: a.example, level: "C1" }); notify(`اتحفظت ${a.word}`); refresh(); }}>💾</button></div>)}
+        <button onClick={async () => { try { await api.saveWord({ word: a.word, meaningAr: a.meaningAr, example: a.example, level: "C1" }); notify(`اتحفظت ${a.word}`); refresh(); } catch (e: any) { notify(e?.message ?? "الكلمة ما اتحفظتش، حاول تاني"); } }}>💾</button></div>)}
     </div></section>
     <section className="card"><h3>🗣️ نطق: أصوات متشابهة ونبر كلمات</h3>
       {MINIMAL_PAIRS.map(m => <p key={m.id}><button dir="ltr" onClick={() => speech.play(m.a)}>🔊 {m.a}</button>
@@ -47,13 +70,22 @@ export function Practice({ state, refresh, speech, notify }: any) {
       {WORD_STRESS.map(s => <p key={s.id} dir="ltr">{s.a} → {s.b}</p>)}</section>
     <section className="card"><h3>🎤 محاكاة IELTS Speaking</h3>
       <div className="controls">{([1,2,3] as const).map(p =>
-        <button key={p} aria-pressed={ieltsPart === p} className={ieltsPart === p ? "active" : ""} onClick={() => setIeltsPart(p)}>Part {p}</button>)}
-        <button onClick={() => setTimer(ieltsPart === 2 ? 120 : 60)}>⏱ مؤقّت {timer ? `(${timer}ث)` : ""}</button></div>
-      <p dir="ltr" className="en">{IELTS[`part${ieltsPart}` as const][0]}</p>
+        <button key={p} aria-pressed={ieltsPart === p} className={ieltsPart === p ? "active" : ""} onClick={() => { setIeltsPart(p); setIeltsQ(0); setIeltsResult(null); timerStartedAt.current = null; setTimer(0); }}>Part {p}</button>)}
+        <button onClick={startTimer}>⏱ مؤقّت {timer ? `(${timer}ث)` : ""}</button></div>
+      <p dir="ltr" className="en">{ieltsQuestions[ieltsQ % ieltsQuestions.length]}</p>
+      <div className="controls">
+        <button onClick={() => { setIeltsQ(q => (q - 1 + ieltsQuestions.length) % ieltsQuestions.length); setIeltsResult(null); }}>← السؤال اللي قبله</button>
+        <span>سؤال {(ieltsQ % ieltsQuestions.length) + 1} من {ieltsQuestions.length}</span>
+        <button onClick={() => { setIeltsQ(q => (q + 1) % ieltsQuestions.length); setIeltsResult(null); }}>السؤال الجاي →</button>
+        {ieltsRec.supported && (ieltsRec.listening
+          ? <button onClick={ieltsRec.stop}>⏹ وقّف التسجيل</button>
+          : <button onClick={() => ieltsRec.start(0, { continuous: true })}>🎙 سجّل إجابتك</button>)}
+      </div>
       <textarea dir="auto" aria-label="إجابة IELTS" value={ieltsText} onChange={e => { setIeltsText(e.target.value); setIeltsResult(null); }} rows={4} placeholder="اتكلم أو اكتب إجابتك…" />
       <button className="primary" onClick={async () => {
         const v = validateEnglishAnswer(ieltsText, 5000); if (!v.ok) return notify(v.error!);
-        setIeltsResult(await api.ielts({ text: v.value, seconds: 60 })); refresh();
+        try { setIeltsResult(await api.ielts({ text: v.value, seconds: elapsedSeconds() })); refresh(); }
+        catch (e: any) { notify(e?.message ?? "تقدير الباند ما كملش، حاول تاني"); }
       }}>تقدير الباند التدريبي</button>
       {ieltsResult && <p aria-live="polite">باند تقديري للتدريب فقط (مش تقييم IELTS رسمي): <b>{ieltsResult.bandEstimate}</b></p>}
     </section>
@@ -64,8 +96,10 @@ export function Practice({ state, refresh, speech, notify }: any) {
       <div className="controls">
         <button className="primary" onClick={async () => {
           const v = validateEnglishAnswer(writingText, 5000); if (!v.ok) return notify(v.error!);
-          const d2 = await api.evaluate({ text: v.value, kind: "writing", refId: WRITING_TASKS[writing].id });
-          setWritingFb(d2.result); refresh();
+          try {
+            const d2 = await api.evaluate({ text: v.value, kind: "writing", refId: WRITING_TASKS[writing].id });
+            setWritingFb(d2.result); refresh();
+          } catch (e: any) { notify(e?.message ?? "تصحيح الكتابة ما كملش، حاول تاني"); }
         }}>صحّح كتابتي</button>
         <button onClick={() => { setWriting((writing + 1) % WRITING_TASKS.length); setWritingFb(null); }}>مهمة تانية</button></div>
       {writingFb && <div aria-live="polite"><p>النتيجة {writingFb.score}/10</p>
@@ -112,9 +146,9 @@ export function Stats({ state, ach }: any) {
     </section></main>;
 }
 
-export function Settings({ state, refresh }: any) {
+export function Settings({ state, refresh, notify }: any) {
   const s = state.settings;
-  const set = async (b: any) => { await api.settings(b); refresh(); };
+  const set = async (b: any) => { try { await api.settings(b); refresh(); } catch (e: any) { notify?.(e?.message ?? "الإعداد ما اتحفظش، حاول تاني"); } };
   return <main><h2>⚙️ الإعدادات</h2><section className="card form">
     <label>الهدف اليومي (أنشطة)
       <input type="number" min={1} max={20} value={s.dailyGoal}

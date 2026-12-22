@@ -57,11 +57,11 @@ export default function App() {
           {tab === "home" && <Home state={state} done={done} due={due.length} todayCount={todayCount}
             open={setLesson} go={setTab} refresh={refresh} notify={setMsg} />}
           {tab === "path" && <Path state={state} open={setLesson} />}
-          {tab === "vocab" && <Vocab state={state} refresh={refresh} speech={speech} />}
+          {tab === "vocab" && <Vocab state={state} refresh={refresh} speech={speech} notify={setMsg} />}
           <Suspense fallback={<p className="card">جارٍ التحميل…</p>}>
           {tab === "practice" && <Practice state={state} refresh={refresh} speech={speech} notify={setMsg} />}
           {tab === "stats" && <Stats state={state} ach={ach} />}
-          {tab === "settings" && <Settings state={state} refresh={refresh} />}
+          {tab === "settings" && <Settings state={state} refresh={refresh} notify={setMsg} />}
           </Suspense>
         </>}
       <nav aria-label="التنقل الرئيسي">
@@ -85,7 +85,7 @@ function Home({ state, done, due, todayCount, open, go, refresh, notify }: any) 
     placement.answer(q, i);
     const nq = placement.next();
     if (!nq) { const r = placement.result(); setResult(r); setQ(null);
-      await api.settings({ startLevel: r.level }); refresh(); }
+      try { await api.settings({ startLevel: r.level }); refresh(); } catch (e: any) { notify(e?.message ?? "ما اتحفظش المستوى، حاول تاني"); } }
     else setQ(nq);
   };
   return <main>
@@ -139,9 +139,11 @@ function LessonView({ lesson, state, speech, back, notify, setDirty }: any) {
   const [chatText, setChatText] = useState("");
   const [chatLog, setChatLog] = useState<any[]>(state.chat.filter((c: any) => c.lessonId === lesson.id));
   const [kbWord, setKbWord] = useState("");
+  const [activeSpeakingIndex, setActiveSpeakingIndex] = useState(0);
   const rec = useRecognition(
-    t => setAnswers(a => { const n = [...a]; n[0] = t; return n; }),
+    (t, i) => setAnswers(a => { const n = [...a]; n[i] = t; return n; }),
     msg => setMicError(msg),
+    activeSpeakingIndex,
   );
   const words = lesson.passage.split(/\s+/);
   let charPos = 0; const spans = words.map((w: string) => { const s = charPos; charPos += w.length + 1; return { w, s }; });
@@ -150,7 +152,10 @@ function LessonView({ lesson, state, speech, back, notify, setDirty }: any) {
   /* H1: draft autosave (debounced) + resume; cleared on completion. */
   useEffect(() => {
     if (result) return;
-    const t = setTimeout(() => localStorage.setItem(draftKey, JSON.stringify({ mcq, answers })), 400);
+    const t = setTimeout(() => {
+      try { localStorage.setItem(draftKey, JSON.stringify({ mcq, answers })); }
+      catch { /* QuotaExceededError / private mode: draft just won't persist */ }
+    }, 400);
     return () => clearTimeout(t);
   }, [mcq, answers, result, draftKey]);
   /* H2: dirty flag for nav guard + beforeunload while answers exist. */
@@ -290,7 +295,9 @@ function LessonView({ lesson, state, speech, back, notify, setDirty }: any) {
             setFeedback(f => { const n = [...f]; n[i] = null; return n; }); setMicError(""); }}
           placeholder="اكتب أو سجّل إجابتك بالإنجليزي…" rows={3} />
         <div className="controls">
-          {rec.supported && <button onClick={rec.start} aria-label="تسجيل صوتي">{rec.listening ? "🔴 بسمعك…" : "🎙 سجّل"}</button>}
+          {rec.supported && (rec.listening && rec.recordingIndex === i
+            ? <button onClick={rec.stop} aria-label="إيقاف التسجيل">⏹ وقّف التسجيل</button>
+            : <button onClick={() => { setActiveSpeakingIndex(i); rec.start(i); }} aria-label={`تسجيل صوتي للسؤال ${i + 1}`}>🎙 سجّل</button>)}
           <button className="primary" onClick={() => evaluate(i)}>قيّم إجابتي</button>
         </div>
         {feedback[i] && <div className="feedback" aria-live="polite">
@@ -317,7 +324,7 @@ function LessonView({ lesson, state, speech, back, notify, setDirty }: any) {
   </main>;
 }
 
-function Vocab({ state, refresh, speech }: any) {
+function Vocab({ state, refresh, speech, notify }: any) {
   const [q, setQ] = useState(""); const [level, setLevel] = useState("all");
   const [flipped, setFlipped] = useState<string | null>(null);
   const list = state.vocab.filter((w: any) =>
@@ -338,8 +345,8 @@ function Vocab({ state, refresh, speech }: any) {
         <div className="controls">
           <button aria-label={`نطق ${w.word}`} onClick={() => speech.play(w.word)}>🔊</button>
           {[["نسيت",0],["صعبة",1],["عرفتها",2]].map(([l,g]: any) =>
-            <button key={g} onClick={async () => { await api.review(w.word, g); refresh(); }}>{l}</button>)}
-          <button aria-label={`حذف ${w.word}`} onClick={async () => { await api.deleteWord(w.word); refresh(); }}>🗑</button>
+            <button key={g} onClick={async () => { try { await api.review(w.word, g); refresh(); } catch (e: any) { notify(e?.message ?? "المراجعة ما اتحفظتش، حاول تاني"); } }}>{l}</button>)}
+          <button aria-label={`حذف ${w.word}`} onClick={async () => { try { await api.deleteWord(w.word); refresh(); } catch (e: any) { notify(e?.message ?? "الحذف ما كملش، حاول تاني"); } }}>🗑</button>
         </div>
         <small>المراجعة الجاية: {new Date(w.dueAt).toLocaleDateString("ar-EG")}</small>
       </div>)}</div>
