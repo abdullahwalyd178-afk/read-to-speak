@@ -1,0 +1,321 @@
+/**
+ * Cloudflare Workers entry — same REST API as backend/src/app.ts (Express),
+ * reimplemented with fetch-style handlers (no Express/Node APIs) so the app
+ * can run on the free workers.dev subdomain. Shared logic/content is reused
+ * verbatim from ../../shared.
+ *
+ * Persistence: Cloudflare KV (binding STATE_KV), one key per anonymous user
+ * id (`user:<uuid>`). Without a KV binding (local tests / first boot) it
+ * falls back to an in-memory Map — data then lives only in this isolate.
+ *
+ * Static frontend: served by the Workers Static Assets binding (ASSETS);
+ * wrangler.toml sets run_worker_first for /api/* and SPA fallback for the rest.
+ */
+import { BOOKS, LESSONS, DICTIONARY } from "../../shared/content.js";
+import { GRAMMAR_DRILLS, PHRASALS, IDIOMS, ACADEMIC, IELTS, WRITING_TASKS } from "../../shared/practice.js";
+import {
+  validateText, validateEnglishAnswer, correctAnswer, bandEstimate,
+  scheduleReview, scoreLesson, ACHIEVEMENTS, streak,
+} from "../../shared/logic.js";
+import { defaultState, type UserState } from "../../shared/types.js";
+
+/* Minimal structural types — avoids a @cloudflare/workers-types dependency. */
+export interface KVLike {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string): Promise<void>;
+}
+export interface WorkerEnv {
+  STATE_KV?: KVLike;
+  ASSETS?: { fetch(request: Request): Promise<Response> };
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_BODY_BYTES = 256 * 1024;
+
+const defaultCode = (status: number) =>
+  status === 400 || status === 422 ? "VALIDATION" : status === 404 ? "NOT_FOUND"
+  : status === 429 ? "RATE_LIMITED" : status >= 500 ? "SERVER_ERROR" : "ERROR";
+
+const json = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "access-control-allow-origin": "*" },
+  });
+
+const err = (status: number, message: string, code?: string, retryAfter?: number): Response =>
+  json({ error: { status, code: code ?? defaultCode(status), message, ...(retryAfter ? { retryAfter } : {}) } }, status);
+
+/** Structured error logging — route/status/code only, never user text. */
+const logError = (path: string, method: string, status: number, code: string) =>
+  console.error(JSON.stringify({ ts: new Date().toISOString(), route: path, method, status, code }));
+
+/* In-memory fallback store (tests / no KV bound). Per-isolate, non-durable. */
+class MemoryKV implements KVLike {
+  private map = new Map<string, string>();
+  async get(key: string) { return this.map.get(key) ?? null; }
+  async put(key: string, value: string) { this.map.set(key, value); }
+}
+const fallbackKV = new MemoryKV();
+
+export interface WorkerOptions {
+  kv?: KVLike;
+  rateLimit?: { max: number; windowMs: number };
+}
+
+export function createWorkerHandler(opts: WorkerOptions = {}) {
+  const rl = opts.rateLimit ?? { max: 120, windowMs: 60_000 };
+  /* Rate limiting is in-memory per isolate (Workers may run many isolates,
+     and counters reset when an isolate is recycled) — same limitation the
+     Express version documents for a single process. */
+  const buckets = new Map<string, number[]>();
+  const today = () => new Date().toISOString().slice(0, 10);
+  const touch = (s: UserState, xp = 0) => { s.activity[today()] = (s.activity[today()] ?? 0) + 1; s.xp += xp; };
+
+  return async function handle(request: Request, env: WorkerEnv = {}): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const method = request.method.toUpperCase();
+    const kv: KVLike = opts.kv ?? env.STATE_KV ?? fallbackKV;
+
+    if (!path.startsWith("/api/") && path !== "/api") {
+      // Static frontend (Workers Static Assets, SPA fallback in wrangler.toml).
+      if (env.ASSETS) return env.ASSETS.fetch(request);
+      return err(404, "المسار غير موجود");
+    }
+    if (method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "access-control-allow-origin": "*",
+          "access-control-allow-methods": "GET,POST,DELETE,OPTIONS",
+          "access-control-allow-headers": "content-type,x-anon-id",
+        },
+      });
+    }
+
+    const load = async (uid: string): Promise<UserState> => {
+      try {
+        const raw = await kv.get(`user:${uid}`);
+        if (raw) return { ...defaultState(), ...JSON.parse(raw) };
+      } catch { /* corrupted value -> start clean rather than crash */ }
+      return defaultState();
+    };
+    const save = (uid: string, s: UserState) => kv.put(`user:${uid}`, JSON.stringify(s));
+
+    /* C2: per-user identity — stable anonymous device ID, validated server-side. */
+    const requireUser = (): string | Response => {
+      const id = request.headers.get("x-anon-id") ?? "";
+      if (!UUID_RE.test(id)) {
+        logError(path, method, 400, "INVALID_ANON_ID");
+        return err(400, "معرّف الجهاز غير صالح، حدّث الصفحة وحاول تاني.", "INVALID_ANON_ID");
+      }
+      return id;
+    };
+
+    const rateLimited = (): Response | null => {
+      const key = `${request.headers.get("x-anon-id") ?? "anon"}:${path}`;
+      const now = Date.now();
+      const hits = (buckets.get(key) ?? []).filter(t => now - t < rl.windowMs);
+      if (hits.length >= rl.max) {
+        const retryAfter = Math.max(1, Math.ceil((rl.windowMs - (now - hits[0])) / 1000));
+        logError(path, method, 429, "RATE_LIMITED");
+        return err(429, "طلبات كتير في وقت قصير. استنى شوية وحاول تاني.", "RATE_LIMITED", retryAfter);
+      }
+      hits.push(now); buckets.set(key, hits);
+      return null;
+    };
+
+    let body: any = {};
+    if (method === "POST" || method === "PUT" || method === "PATCH") {
+      const text = await request.text();
+      if (text.length > MAX_BODY_BYTES) return err(413, "النص المبعوت كبير زيادة عن اللزوم.");
+      if (text.trim()) {
+        try { body = JSON.parse(text); }
+        catch { return err(400, "البيانات المبعوتة مش سليمة."); }
+      }
+    }
+
+    try {
+      if (method === "GET" && path === "/api/health")
+        return json({ ok: true, service: "fluency-path-api" });
+      if (method === "GET" && path === "/api/books") return json({ books: BOOKS });
+      if (method === "GET" && path === "/api/lessons") {
+        const level = url.searchParams.get("level");
+        return json({ lessons: LESSONS.filter(l => !level || l.level === level) });
+      }
+      const lessonMatch = path.match(/^\/api\/lessons\/([^/]+)$/);
+      if (method === "GET" && lessonMatch) {
+        const lesson = LESSONS.find(l => l.id === decodeURIComponent(lessonMatch[1]));
+        if (!lesson) return err(404, "الدرس غير موجود");
+        return json({ lesson });
+      }
+      if (method === "GET" && path === "/api/practice")
+        return json({ grammar: GRAMMAR_DRILLS, phrasals: PHRASALS, idioms: IDIOMS, academic: ACADEMIC, ielts: IELTS, writing: WRITING_TASKS });
+
+      if (method === "GET" && path === "/api/state") {
+        const uid = requireUser(); if (uid instanceof Response) return uid;
+        const s = await load(uid);
+        return json({ state: s, streak: streak(s.activity), achievements: ACHIEVEMENTS.map(a => ({ id: a.id, titleAr: a.titleAr, unlocked: a.test(s) })) });
+      }
+
+      /* C1: translate/evaluate/chat are local rule-based — always available. */
+      if (method === "POST" && path === "/api/translate") {
+        const limited = rateLimited(); if (limited) return limited;
+        const v = validateText(body?.word, 60);
+        if (!v.ok) return err(400, v.error!);
+        const word = v.value.toLowerCase().replace(/[^a-z'-]/g, "");
+        if (!word) return err(400, "اكتب كلمة إنجليزية عشان أجيب معناها.");
+        const meaningAr = DICTIONARY[word];
+        return json({ word, found: Boolean(meaningAr), meaningAr: meaningAr ?? "مش موجودة في القاموس المدمج — احفظها واسأل عنها في درسك." });
+      }
+
+      if (method === "POST" && path === "/api/vocab") {
+        const uid = requireUser(); if (uid instanceof Response) return uid;
+        const v = validateText(body?.word, 60);
+        if (!v.ok) return err(400, v.error!);
+        const s = await load(uid);
+        if (!s.vocab.some(w => w.word === v.value.toLowerCase())) {
+          const sched = scheduleReview(1, 2.5, 1);
+          s.vocab.push({ word: v.value.toLowerCase(), meaningAr: String(body?.meaningAr ?? "").slice(0, 200), example: String(body?.example ?? "").slice(0, 300), level: ["A2", "B1", "B2", "C1"].includes(body?.level) ? body.level : "B1", ...sched, reviews: 0 });
+          touch(s, 2);
+        }
+        await save(uid, s);
+        return json({ vocab: s.vocab }, 201);
+      }
+      const vocabMatch = path.match(/^\/api\/vocab\/([^/]+)$/);
+      if (method === "DELETE" && vocabMatch) {
+        const uid = requireUser(); if (uid instanceof Response) return uid;
+        const s = await load(uid);
+        s.vocab = s.vocab.filter(w => w.word !== decodeURIComponent(vocabMatch[1]));
+        await save(uid, s);
+        return json({ vocab: s.vocab });
+      }
+      if (method === "POST" && path === "/api/vocab/review") {
+        const uid = requireUser(); if (uid instanceof Response) return uid;
+        const grade = Number(body?.grade);
+        if (![0, 1, 2].includes(grade)) return err(400, "grade لازم يكون 0 أو 1 أو 2");
+        const s = await load(uid);
+        const w = s.vocab.find(x => x.word === String(body?.word ?? "").toLowerCase());
+        if (!w) return err(404, "الكلمة غير موجودة");
+        Object.assign(w, scheduleReview(w.intervalDays, w.ease, grade as 0 | 1 | 2));
+        w.reviews++; touch(s, 3); await save(uid, s);
+        return json({ word: w });
+      }
+
+      /* C4: completion + XP require real answers, scored server-side. */
+      const completeMatch = path.match(/^\/api\/lessons\/([^/]+)\/complete$/);
+      if (method === "POST" && completeMatch) {
+        const limited = rateLimited(); if (limited) return limited;
+        const uid = requireUser(); if (uid instanceof Response) return uid;
+        const lesson = LESSONS.find(l => l.id === decodeURIComponent(completeMatch[1]));
+        if (!lesson) return err(404, "الدرس غير موجود");
+        const mcqAnswers = body?.mcqAnswers;
+        const speakingAnswers = body?.speakingAnswers;
+        const mcqOk = Array.isArray(mcqAnswers) && mcqAnswers.length === lesson.mcqs.length
+          && mcqAnswers.every((a: any, i: number) => Number.isInteger(a) && a >= 0 && a < lesson.mcqs[i].options.length);
+        if (!mcqOk) {
+          logError(path, method, 422, "INCOMPLETE_LESSON");
+          return err(422, "جاوب كل أسئلة الفهم الأول عشان الدرس يتحسب.", "INCOMPLETE_LESSON");
+        }
+        if (!Array.isArray(speakingAnswers) || speakingAnswers.length !== lesson.speaking.length) {
+          logError(path, method, 422, "INCOMPLETE_LESSON");
+          return err(422, "اكتب إجابة لكل سؤال كلام عشان الدرس يتحسب.", "INCOMPLETE_LESSON");
+        }
+        const speaking: ReturnType<typeof correctAnswer>[] = [];
+        for (let i = 0; i < lesson.speaking.length; i++) {
+          const v = validateEnglishAnswer(speakingAnswers[i], 2000);
+          if (!v.ok) return err(422, `سؤال الكلام ${i + 1}: ${v.error}`, "INCOMPLETE_LESSON");
+          speaking.push(correctAnswer(v.value, lesson.speaking[i].targetWords));
+        }
+        const mcqCorrect = lesson.mcqs.filter((m, i) => mcqAnswers[i] === m.answer).length;
+        const { mcqScore, speakingScore, score } = scoreLesson(mcqCorrect, lesson.mcqs.length, speaking.map(r => r.score));
+        const s = await load(uid);
+        const prev = s.completed[lesson.id];
+        const first = !prev;
+        const xpEarned = first ? Math.round(10 + score * 0.4) : (score > (prev?.score ?? 0) ? 10 : 2);
+        s.completed[lesson.id] = {
+          score: Math.max(score, prev?.score ?? 0), mcqScore, speakingScore,
+          attempts: (prev?.attempts ?? 0) + 1, at: new Date().toISOString(),
+        };
+        speaking.forEach((r, i) => {
+          s.attempts.push({ kind: "speaking", refId: lesson.id, score: r.score, detail: r.corrected, text: String(speakingAnswers[i]).slice(0, 500), at: new Date().toISOString() });
+          if (r.notesAr.length && r.corrected !== String(speakingAnswers[i]).trim())
+            s.errors.push({ text: String(speakingAnswers[i]).slice(0, 500), correction: r.corrected, noteAr: r.notesAr[0], at: new Date().toISOString() });
+        });
+        touch(s, xpEarned); await save(uid, s);
+        return json({ completed: s.completed, xp: s.xp, xpEarned, score, mcqScore, speakingScore, speaking });
+      }
+
+      if (method === "POST" && path === "/api/evaluate") {
+        const limited = rateLimited(); if (limited) return limited;
+        const uid = requireUser(); if (uid instanceof Response) return uid;
+        const v = validateEnglishAnswer(body?.text, 3000);
+        if (!v.ok) return err(400, v.error!);
+        const targets: string[] = Array.isArray(body?.targetWords) ? body.targetWords.slice(0, 10).map(String) : [];
+        const result = correctAnswer(v.value, targets);
+        const s = await load(uid);
+        s.attempts.push({ kind: String(body?.kind ?? "speaking").slice(0, 30), refId: String(body?.refId ?? "").slice(0, 60), score: result.score, detail: result.corrected, text: v.value.slice(0, 500), at: new Date().toISOString() });
+        if (result.notesAr.length && result.corrected !== v.value)
+          s.errors.push({ text: v.value.slice(0, 500), correction: result.corrected, noteAr: result.notesAr[0], at: new Date().toISOString() });
+        touch(s, 10); await save(uid, s);
+        return json({ result });
+      }
+
+      if (method === "POST" && path === "/api/ielts/evaluate") {
+        const limited = rateLimited(); if (limited) return limited;
+        const v = validateEnglishAnswer(body?.text, 5000);
+        if (!v.ok) return err(400, v.error!);
+        const seconds = Math.max(1, Math.min(600, Number(body?.seconds) || 60));
+        const correction = correctAnswer(v.value);
+        return json({ bandEstimate: bandEstimate(v.value, seconds), isEstimate: true, correction });
+      }
+
+      if (method === "POST" && path === "/api/settings") {
+        const uid = requireUser(); if (uid instanceof Response) return uid;
+        const s = await load(uid);
+        const b = body ?? {};
+        if (b.dailyGoal !== undefined) s.settings.dailyGoal = Math.max(1, Math.min(20, Number(b.dailyGoal) || 3));
+        if (b.audioRate !== undefined) s.settings.audioRate = Math.max(0.5, Math.min(1.5, Number(b.audioRate) || 1));
+        if (b.showArabic !== undefined) s.settings.showArabic = Boolean(b.showArabic);
+        if (b.dark !== undefined) s.settings.dark = Boolean(b.dark);
+        if (["A2", "B1", "B2", "C1"].includes(b.startLevel)) s.settings.startLevel = b.startLevel;
+        await save(uid, s);
+        return json({ settings: s.settings });
+      }
+
+      /* H3: partner grounded in the client's current lesson; honest 404. */
+      if (method === "POST" && path === "/api/chat") {
+        const limited = rateLimited(); if (limited) return limited;
+        const uid = requireUser(); if (uid instanceof Response) return uid;
+        const v = validateEnglishAnswer(body?.text, 1000);
+        if (!v.ok) return err(400, v.error!);
+        const lesson = LESSONS.find(l => l.id === body?.lessonId);
+        if (!lesson) return err(404, "الدرس اللي بتتكلم عنه مش موجود — افتح درس الأول.");
+        const correction = correctAnswer(v.value, lesson.vocab.slice(0, 3).map(w => w.word));
+        const used = correction.targetUsed[0];
+        const reply = used
+          ? `Great use of “${used}”! In “${lesson.title}” we also practised “${lesson.vocab[1]?.word ?? lesson.vocab[0].word}”. ${lesson.speaking[1].prompt}`
+          : `Good try. In “${lesson.title}”, try using “${lesson.vocab[0].word}” (${lesson.vocab[0].meaningAr}). ${lesson.speaking[0].prompt}`;
+        const s = await load(uid);
+        s.chat.push({ lessonId: lesson.id, role: "user", text: v.value, at: new Date().toISOString() });
+        s.chat.push({ lessonId: lesson.id, role: "partner", text: reply, at: new Date().toISOString() });
+        touch(s, 5); await save(uid, s);
+        return json({ reply, correctionAr: correction.notesAr[0], lessonId: lesson.id, lessonTitle: lesson.title });
+      }
+
+      logError(path, method, 404, "NOT_FOUND");
+      return err(404, "المسار غير موجود");
+    } catch {
+      logError(path, method, 500, "SERVER_ERROR");
+      return err(500, "خطأ من السيرفر مش منك. حاول تاني بعد شوية.");
+    }
+  };
+}
+
+const handler = createWorkerHandler();
+
+export default {
+  fetch(request: Request, env: WorkerEnv): Promise<Response> {
+    return handler(request, env);
+  },
+};

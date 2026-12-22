@@ -10,12 +10,17 @@
     "dev": "concurrently -n api,web \"npm run dev -w backend\" \"npm run dev -w frontend\"",
     "build": "npm run build -w backend && npm run build -w frontend",
     "test": "vitest run",
-    "typecheck": "npm run typecheck -w backend && npm run typecheck -w frontend"
+    "typecheck": "npm run typecheck -w backend && npm run typecheck -w frontend",
+    "cf:dev": "npm run build -w frontend && wrangler dev",
+    "cf:kv:create": "wrangler kv namespace create STATE_KV",
+    "deploy": "npm run build -w frontend && wrangler deploy",
+    "typecheck:worker": "tsc -p worker/tsconfig.json"
   },
   "devDependencies": {
     "concurrently": "^9.1.0",
     "vitest": "^3.0.5",
-    "typescript": "^5.7.3"
+    "typescript": "^5.7.3",
+    "wrangler": "^4.0.0"
   },
   "type": "module"
 }

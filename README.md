@@ -114,6 +114,57 @@ Copy `.env.example` to `.env` to change `PORT` / `DATA_FILE`.
 | POST | `/api/settings` | update settings (clamped/validated) |
 | POST | `/api/chat` `{text, lessonId}` | lesson-grounded partner reply |
 
+## Deploy on Cloudflare Workers (free workers.dev subdomain)
+
+The same app also runs as a single Cloudflare Worker: `worker/src/index.ts`
+implements the identical `/api/*` routes with fetch-style handlers (shared
+logic/content reused), per-user state lives in Cloudflare KV (binding
+`STATE_KV`, one `user:<uuid>` key per anonymous device id), and the built
+frontend is served from the same Worker via Workers Static Assets with SPA
+fallback. The Express version above is untouched and still works locally.
+
+Resulting URL shape (free, no domain purchase or renewal, HTTPS automatic):
+
+```
+https://read-to-speak.<your-account-subdomain>.workers.dev
+```
+
+`read-to-speak` is the Worker name (first label, chosen in `wrangler.toml`);
+the middle label is your Cloudflare account's workers.dev subdomain. A custom
+domain (e.g. `ieltslab.com`, ~$10–12/year) can be attached later in minutes
+from the Cloudflare dashboard, but is not required.
+
+### One-time setup + deploy
+
+```bash
+npm install                 # installs wrangler (devDependency)
+npx wrangler login          # connect your Cloudflare account (browser OAuth)
+npm run cf:kv:create        # creates the STATE_KV namespace, prints its id
+# paste that id into wrangler.toml, replacing REPLACE_WITH_KV_NAMESPACE_ID
+npm run deploy              # builds frontend, then `wrangler deploy`
+```
+
+Local Worker preview (uses a local KV simulation): `npm run cf:dev`.
+
+### Free-tier notes & Worker-specific limitations
+
+- Workers free plan (100k requests/day) and KV free tier (100k reads/day,
+  1k writes/day, 1 GB) are far above this app's per-user usage; static asset
+  requests are free and unmetered.
+- KV is **eventually consistent**: a write can take up to ~60s to be visible
+  in other regions, so a state read immediately after a write from a
+  different region may briefly show the previous value. Same-device flows
+  are normally read-your-writes in practice.
+- Rate limiting is in-memory **per isolate**: counters are not shared across
+  isolates/regions and reset when an isolate recycles, so it blunts bursts
+  rather than enforcing a hard global quota.
+- Identity is still the anonymous per-device UUID (`x-anon-id`) — isolated
+  per browser, not synced across devices, lost if browser storage is
+  cleared. No accounts/auth yet.
+- Without the KV binding the Worker falls back to in-memory state (used by
+  the unit tests); that data is non-durable and per-isolate, so always bind
+  `STATE_KV` in production.
+
 ## Limitations (honest)
 
 - No accounts/auth: identity is an anonymous per-device UUID, so progress is
