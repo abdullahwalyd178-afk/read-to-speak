@@ -53,12 +53,20 @@ export function parseDictionaryApi(data: any): OnlineEntry | null {
   };
 }
 
+/** Wiktionary refuses requests with no User-Agent at all (403), and a Workers
+ *  fetch sends none by default — that is exactly how the first deploy of the
+ *  provider swap still came back empty. Identify ourselves and ask for JSON. */
+export const PROVIDER_HEADERS = {
+  "user-agent": "read-to-speak/1.0 (word lookup; +https://read-to-speak.majlis-chat-sgo7.workers.dev)",
+  accept: "application/json",
+};
+
 const QUOTA_RE = /MYMEMORY WARNING|QUOTA|LIMIT/i;
 
 export async function translateText(text: string, from: string, to: string, fetchFn: FetchFn): Promise<string | null> {
   // MyMemory first (documented free API), quota-aware.
   try {
-    const r = await fetchFn(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${from}%7C${to}`);
+    const r = await fetchFn(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${from}%7C${to}`, { headers: PROVIDER_HEADERS });
     if (r.ok) {
       const d = await r.json();
       const t = d?.responseData?.translatedText as string | undefined;
@@ -67,7 +75,7 @@ export async function translateText(text: string, from: string, to: string, fetc
   } catch { /* fall through */ }
   // Google Translate gtx fallback (unofficial, no key).
   try {
-    const r = await fetchFn(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${from}&tl=${to}&dt=t&q=${encodeURIComponent(text)}`);
+    const r = await fetchFn(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${from}&tl=${to}&dt=t&q=${encodeURIComponent(text)}`, { headers: PROVIDER_HEADERS });
     if (r.ok) {
       const d = await r.json();
       const t = Array.isArray(d?.[0]) ? d[0].map((seg: any) => seg?.[0] ?? "").join("") : "";
@@ -118,14 +126,6 @@ interface OnlineProvider {
  *  skipped, not fatal: the next one still answers. Only when every provider
  *  fails do we report "unavailable", and a clean 404 from any provider means
  *  the word really is missing. */
-/** Wiktionary refuses requests with no User-Agent at all (403), and a Workers
- *  fetch sends none by default — that is exactly how the first deploy of the
- *  provider swap still came back empty. Identify ourselves and ask for JSON. */
-export const PROVIDER_HEADERS = {
-  "user-agent": "read-to-speak/1.0 (word lookup; +https://read-to-speak.majlis-chat-sgo7.workers.dev)",
-  accept: "application/json",
-};
-
 export const ONLINE_PROVIDERS: OnlineProvider[] = [
   {
     name: "wiktionary",
