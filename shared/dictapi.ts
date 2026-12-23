@@ -144,23 +144,40 @@ export const ONLINE_PROVIDERS: OnlineProvider[] = [
 
 async function fetchEntry(word: string, fetchFn: FetchFn): Promise<OnlineResult> {
   let sawNotFound = false;
+  let sawSkipped = false;
   for (const provider of ONLINE_PROVIDERS) {
     let res: any;
-    try { res = await fetchFn(provider.url(word), { headers: PROVIDER_HEADERS }); } catch { continue; }
+    try { res = await fetchFn(provider.url(word), { headers: PROVIDER_HEADERS }); }
+    catch { sawSkipped = true; continue; }
     if (res?.status === 404) { sawNotFound = true; continue; }
-    if (!res?.ok) continue;
+    if (!res?.ok) { sawSkipped = true; continue; }
     let entry: OnlineEntry | null = null;
     try { entry = provider.parse(await res.json(), word); } catch { /* malformed payload */ }
     if (entry) return { ok: true, entry };
+    sawSkipped = true;
   }
+  /* A provider that timed out, was refused or returned garbage proves nothing
+     about the word. Only a clean 404 from every provider means "not found";
+     anything else is an outage, because calling a real word missing is worse
+     than admitting the lookup failed. */
+  if (sawSkipped) return { ok: false, reason: "unavailable" };
   return { ok: false, reason: sawNotFound ? "not_found" : "unavailable" };
 }
 
-export async function lookupOnline(word: string, fetchFn: FetchFn, localMeaningAr?: string): Promise<OnlineResult> {
+export type TranslateFn = (text: string, from: string, to: string) => Promise<string | null>;
+
+export async function lookupOnline(
+  word: string, fetchFn: FetchFn, localMeaningAr?: string, translateFn?: TranslateFn,
+): Promise<OnlineResult> {
   const found = await fetchEntry(word, fetchFn);
   if (!found.ok) return found;
   const entry = found.entry;
-  entry.meaningAr = localMeaningAr ?? (await translateText(entry.word, "en", "ar", fetchFn)) ?? undefined;
+  let meaningAr = localMeaningAr;
+  if (!meaningAr && translateFn) {
+    try { meaningAr = (await translateFn(entry.word, "en", "ar")) ?? undefined; } catch { /* fall through to HTTP providers */ }
+  }
+  if (!meaningAr) meaningAr = (await translateText(entry.word, "en", "ar", fetchFn)) ?? undefined;
+  entry.meaningAr = meaningAr;
   return { ok: true, entry };
 }
 
@@ -172,6 +189,7 @@ export interface DictCache { get(key: string): Promise<string | null>; put(key: 
  *  English -> online lookup with local meaning preferred. Cached 30 days. */
 export async function resolveDictionaryQuery(
   query: string, fetchFn: FetchFn, cache?: DictCache, timeoutMs = LOOKUP_TIMEOUT_MS,
+  translateFn?: TranslateFn,
 ): Promise<{ entry: OnlineEntry; cached: boolean } | { error: "not_found" | "unavailable"; suggestions: string[] }> {
   const bounded = withLookupTimeout(fetchFn, timeoutMs);
   const q = query.trim().toLowerCase();
@@ -197,7 +215,7 @@ export async function resolveDictionaryQuery(
     } catch { /* cache is best-effort */ }
   }
   const localMeaning = searchDictionary(word).results.find(r => r.word === word)?.meaningAr;
-  const result = await lookupOnline(word, bounded, localMeaning);
+  const result = await lookupOnline(word, bounded, localMeaning, translateFn);
   if (!result.ok)
     return { error: result.reason, suggestions: searchDictionary(word).suggestions.map(s => s.word) };
   if (cache) { try { await cache.put(cacheKey, JSON.stringify({ at: Date.now(), entry: result.entry })); } catch { /* ignore */ } }

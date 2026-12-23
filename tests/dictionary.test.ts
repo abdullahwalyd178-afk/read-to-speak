@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { searchDictionary, DICT_ENTRIES } from "../shared/dictionary";
-import { createWorkerHandler, type KVLike } from "../worker/src/index";
+import { createWorkerHandler, createAiTranslate, AI_DAILY_LIMIT, type KVLike } from "../worker/src/index";
 
 describe("قاموس لغة dictionary", () => {
   it("aggregates all banks into a broad offline dictionary", () => {
@@ -216,6 +216,68 @@ describe("online dictionary (mocked providers)", () => {
     expect(body.meaningAr).not.toContain("مش موجودة في القاموس المدمج");
   });
 
+  it("counts AI lookups per day and stops at the guard instead of burning the allowance", async () => {
+    const map = new Map<string, string>();
+    const kv: KVLike = { get: async k => map.get(k) ?? null, put: async (k, v) => { map.set(k, v); } };
+    let calls = 0;
+    const ai = { run: async () => { calls++; return { response: "مؤقت" }; } };
+    const day = () => new Date("2026-12-23T10:00:00Z");
+
+    const translate = createAiTranslate(ai, kv, 2, day);
+    expect(await translate("ephemeral", "en", "ar")).toBe("مؤقت");
+    expect(await translate("quixotic", "en", "ar")).toBe("مؤقت");
+    // Third lookup the same day is past the guard: no model call, no Arabic.
+    expect(await translate("ubiquitous", "en", "ar")).toBeNull();
+    expect(calls).toBe(2);
+    expect(map.get("ai:count:2026-12-23")).toBe("2");
+
+    // A new day starts a fresh budget.
+    const nextDay = createAiTranslate(ai, kv, 2, () => new Date("2026-12-24T00:05:00Z"));
+    expect(await nextDay("ameliorate", "en", "ar")).toBe("مؤقت");
+    expect(calls).toBe(3);
+    expect(AI_DAILY_LIMIT).toBeGreaterThan(100);
+  });
+
+  it("uses the Workers AI translate function first and returns a real Arabic meaning", async () => {
+    const fetchFn = async (url: string) => {
+      if (url.includes("wiktionary")) return jsonRes(WIKT_OK);
+      throw new Error("the HTTP translation providers must not be called when AI answers");
+    };
+    const kv: KVLike = { get: async () => null, put: async () => {} };
+    const handle = createWorkerHandler({
+      kv, fetchFn: fetchFn as any,
+      translateFn: async (text: string) => (text === "ephemeral" ? "مؤقت" : null),
+    });
+    const headers = { "x-anon-id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" };
+    const r = await handle(new Request("https://x/api/translate", {
+      method: "POST", headers, body: JSON.stringify({ word: "ephemeral" }),
+    }));
+    const body: any = await r.json();
+    expect(body.found).toBe(true);
+    expect(body.meaningAr).toBe("مؤقت");
+    expect(body.meaningArMissing).toBeUndefined();
+  });
+
+  it("falls back to the HTTP providers when the AI translation returns nothing usable", async () => {
+    const fetchFn = async (url: string) => {
+      if (url.includes("wiktionary")) return jsonRes(WIKT_OK);
+      if (url.includes("mymemory")) return jsonRes({ responseData: { translatedText: "عابر" } });
+      throw new Error(url);
+    };
+    const kv: KVLike = { get: async () => null, put: async () => {} };
+    const handle = createWorkerHandler({
+      kv, fetchFn: fetchFn as any,
+      translateFn: async () => null,
+    });
+    const headers = { "x-anon-id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc" };
+    const r = await handle(new Request("https://x/api/translate", {
+      method: "POST", headers, body: JSON.stringify({ word: "ephemeral" }),
+    }));
+    const body: any = await r.json();
+    expect(body.found).toBe(true);
+    expect(body.meaningAr).toBe("عابر");
+  });
+
   it("returns the English definition, not a fake not-found, when the Arabic leg fails", async () => {
     const fetchFn = async (url: string) => {
       if (url.includes("wiktionary")) return jsonRes(WIKT_OK);
@@ -234,6 +296,29 @@ describe("online dictionary (mocked providers)", () => {
     expect(body.definitionEn).toContain("short period of time");
     expect(body.meaningAr).toContain("التعريف بالإنجليزي");
     expect(body.meaningAr).not.toContain("مش موجودة في القاموس المدمج");
+  });
+
+  it("a provider that timed out or was refused can never turn into not_found", async () => {
+    // Wiktionary 404s, dictionaryapi is refused (403): the word is unknown, not missing.
+    const mixed = async (url: string) => {
+      if (url.includes("wiktionary")) return jsonRes({}, 404);
+      return { ok: false, status: 403, json: async () => ({}) };
+    };
+    const out: any = await resolveDictionaryQuery("quixotic", mixed);
+    expect(out.error).toBe("unavailable");
+
+    // A timeout on one provider and a 404 on the other is still an outage.
+    const timedOut = async (url: string) => {
+      if (url.includes("wiktionary")) throw new Error("timeout");
+      return jsonRes({}, 404);
+    };
+    const out2: any = await resolveDictionaryQuery("quixotic", timedOut);
+    expect(out2.error).toBe("unavailable");
+
+    // Only every provider answering a clean 404 means the word is missing.
+    const both404 = async () => jsonRes({}, 404);
+    const out3: any = await resolveDictionaryQuery("zzzzqq", both404);
+    expect(out3.error).toBe("not_found");
   });
 
   it("keeps the honest not-found message when every provider says 404", async () => {

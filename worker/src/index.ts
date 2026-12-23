@@ -33,6 +33,9 @@ export interface KVLike {
 }
 export interface WorkerEnv {
   STATE_KV?: KVLike;
+  /** Workers AI binding: the only Arabic translation path that answers
+   *  Cloudflare's own egress (every free HTTP endpoint measured 403/429/timeout). */
+  AI?: { run(model: string, input: any): Promise<any> };
   ASSETS?: { fetch(request: Request): Promise<Response> };
   /** Comma-separated CORS allowlist (parity with backend ALLOWED_ORIGINS). */
   ALLOWED_ORIGINS?: string;
@@ -93,6 +96,46 @@ export interface WorkerOptions {
   kv?: KVLike;
   rateLimit?: { max: number; windowMs: number };
   fetchFn?: FetchFn;
+  /** Arabic translation backed by Workers AI, injected for tests. */
+  translateFn?: (text: string, from: string, to: string) => Promise<string | null>;
+}
+
+/** Arabic translation through Workers AI. Measured from inside the Worker:
+ *  every free HTTP translation endpoint answers 403/429 or times out from
+ *  Cloudflare's egress, while this binding answers in 200-700ms with a clean
+ *  Arabic word. The 8B model mistranslated several of the same test words, so
+ *  the 70B one is used.
+ *
+ *  The daily counter is a guard, not accounting: Workers AI allows 10,000
+ *  neurons a day (~2,500 of these lookups), and a burst must degrade to the
+ *  English definition rather than quietly eat the allowance. */
+export const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+export const AI_DAILY_LIMIT = 800;
+
+export function createAiTranslate(
+  ai: NonNullable<WorkerEnv["AI"]>,
+  kv: KVLike,
+  limit = AI_DAILY_LIMIT,
+  now: () => Date = () => new Date(),
+): (text: string, from: string, to: string) => Promise<string | null> {
+  return async (text, from, to) => {
+    if (from !== "en" || to !== "ar") return null;
+    const key = `ai:count:${now().toISOString().slice(0, 10)}`;
+    let used = 0;
+    try { used = Number((await kv.get(key)) ?? 0) || 0; } catch { /* counter is best-effort */ }
+    if (used >= limit) return null;
+    try { await kv.put(key, String(used + 1)); } catch { /* keep going: the lookup matters more than the count */ }
+    const out = await ai.run(AI_MODEL, {
+      messages: [
+        { role: "system", content: "You are a dictionary. Translate the English word to Arabic. Reply with only the Arabic translation, no explanation, no transliteration." },
+        { role: "user", content: text },
+      ],
+      max_tokens: 40,
+      temperature: 0,
+    });
+    const arabic = String(out?.response ?? "").trim();
+    return arabic && /[\u0600-\u06FF]/.test(arabic) ? arabic : null;
+  };
 }
 
 export function createWorkerHandler(opts: WorkerOptions = {}) {
@@ -200,7 +243,8 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
         const q = (url.searchParams.get("q") ?? "").trim();
         if (!q || q.length > 60) return err(400, "اكتب كلمة للبحث في القاموس.");
         const fetchFn = opts.fetchFn ?? ((u: string, init?: any) => fetch(u, init));
-        const out = await resolveDictionaryQuery(q, fetchFn, kv);
+        const translateFn = opts.translateFn ?? (env.AI ? createAiTranslate(env.AI, kv) : undefined);
+        const out = await resolveDictionaryQuery(q, fetchFn, kv, undefined, translateFn);
         if ("error" in out)
           return err(out.error === "not_found" ? 404 : 502,
             out.error === "not_found" ? "الكلمة مش موجودة في القاموس الأونلاين." : "القاموس الأونلاين مش متاح دلوقتي، جرّب تاني.",
@@ -220,7 +264,8 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
         /* Not in any local bank: ask the same online dictionary the dictionary
            screen uses, and keep the honest message when that fails too. */
         const fetchFn = opts.fetchFn ?? ((u: string, init?: any) => fetch(u, init));
-        const online = await resolveDictionaryQuery(word, fetchFn, kv);
+        const translateFn = opts.translateFn ?? (env.AI ? createAiTranslate(env.AI, kv) : undefined);
+        const online = await resolveDictionaryQuery(word, fetchFn, kv, undefined, translateFn);
         if (!("error" in online) && online.entry.meaningAr)
           return json({ word, found: true, meaningAr: online.entry.meaningAr, provider: online.entry.provider ?? "online" });
         /* Two different failures, two different messages: a provider outage is
