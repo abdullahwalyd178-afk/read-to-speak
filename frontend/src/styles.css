@@ -20,7 +20,6 @@ button.active{background:var(--accent);color:#fff}
 /* Six tabs are too wide for a phone row, so on small screens the bar becomes two tidy
    rows of three and the page reserves the height it takes. Wider screens keep one row. */
 nav{position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--track);display:flex;justify-content:center;flex-wrap:nowrap;gap:2px;padding:6px 4px calc(6px + env(safe-area-inset-bottom));z-index:10}
-nav button{margin:2px}
 .en{direction:ltr;text-align:left;line-height:1.7}
 .passage .w{border:none;background:none;padding:2px 3px;margin:0;border-radius:6px;font-size:1.05rem}
 .passage .w:hover{background:var(--track)}
@@ -66,10 +65,11 @@ input[type=range]{accent-color:var(--accent)}
 [data-theme=dark] .banner.error{background:#47201c;color:#f3b8b0}
 
 .idiom{border:none;background:none;padding:0;margin:0;text-decoration:underline dotted var(--accent) 2px;text-underline-offset:3px;font:inherit;color:inherit}
-/* Phone tab bar: two rows of three, and room reserved so it never covers the page. */
+/* Phone tab bar: six tabs share one row at a size that fits, so nothing wraps,
+   gets clipped, or hides the end of the page. Wider screens are unchanged. */
 @media (max-width:600px){
-nav{flex-wrap:wrap}
-nav button{flex:1 1 30%;min-width:0;white-space:nowrap;padding:8px 6px;margin:0;font-size:.85rem}
-.app{padding-bottom:calc(128px + env(safe-area-inset-bottom))}
+nav{gap:0;padding:6px 2px calc(6px + env(safe-area-inset-bottom))}
+nav button{flex:1 1 0;min-width:0;margin:0;padding:8px 2px;font-size:.62rem;white-space:nowrap}
+.app{padding-bottom:calc(84px + env(safe-area-inset-bottom))}
 }
-@media (max-width:420px){nav button{font-size:.78rem;padding:7px 4px}}
+@media (max-width:340px){nav button{font-size:.56rem;padding:8px 1px}}
