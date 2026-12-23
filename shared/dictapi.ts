@@ -118,6 +118,14 @@ interface OnlineProvider {
  *  skipped, not fatal: the next one still answers. Only when every provider
  *  fails do we report "unavailable", and a clean 404 from any provider means
  *  the word really is missing. */
+/** Wiktionary refuses requests with no User-Agent at all (403), and a Workers
+ *  fetch sends none by default — that is exactly how the first deploy of the
+ *  provider swap still came back empty. Identify ourselves and ask for JSON. */
+export const PROVIDER_HEADERS = {
+  "user-agent": "read-to-speak/1.0 (word lookup; +https://read-to-speak.majlis-chat-sgo7.workers.dev)",
+  accept: "application/json",
+};
+
 export const ONLINE_PROVIDERS: OnlineProvider[] = [
   {
     name: "wiktionary",
@@ -138,7 +146,7 @@ async function fetchEntry(word: string, fetchFn: FetchFn): Promise<OnlineResult>
   let sawNotFound = false;
   for (const provider of ONLINE_PROVIDERS) {
     let res: any;
-    try { res = await fetchFn(provider.url(word)); } catch { continue; }
+    try { res = await fetchFn(provider.url(word), { headers: PROVIDER_HEADERS }); } catch { continue; }
     if (res?.status === 404) { sawNotFound = true; continue; }
     if (!res?.ok) continue;
     let entry: OnlineEntry | null = null;

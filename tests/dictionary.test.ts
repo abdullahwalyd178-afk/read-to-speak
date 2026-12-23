@@ -173,6 +173,20 @@ describe("online dictionary (mocked providers)", () => {
     expect(e.meanings[0].definitions[0].example).toBe("An ephemeral pleasure.");
   });
 
+  it("identifies itself on every provider call, because Wiktionary 403s a bare request", async () => {
+    const seen: any[] = [];
+    const fetchFn = async (url: string, init?: any) => {
+      seen.push({ url, ua: init?.headers?.["user-agent"] });
+      if (url.includes("wiktionary")) return jsonRes(WIKT_OK);
+      return jsonRes({ responseData: { translatedText: "عابر" } });
+    };
+    const out: any = await resolveDictionaryQuery("ephemeral", fetchFn);
+    expect(out.entry.provider).toBe("wiktionary");
+    const first = seen.find(s => s.url.includes("wiktionary"));
+    expect(first.ua).toBeTruthy();
+    expect(String(first.ua)).toContain("read-to-speak");
+  });
+
   it("falls back to dictionaryapi.dev when Wiktionary is blocked", async () => {
     const fetchFn = async (url: string) => {
       if (url.includes("wiktionary")) return { ok: false, status: 403, json: async () => ({}) };
