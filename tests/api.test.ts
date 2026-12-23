@@ -132,7 +132,10 @@ describe("API", () => {
       const r = await request(local).post("/api/translate").send({ word });
       expect(r.status).toBe(200);
       expect(r.body.found).toBe(false);
-      expect(r.body.meaningAr).toContain("مش موجودة");
+      // Offline here means the provider is unreachable, and an outage must be
+      // reported as an outage — never as "this word does not exist".
+      expect(r.body.lookupFailed).toBe(true);
+      expect(r.body.meaningAr).toContain("مش متاح");
     }
   });
 
