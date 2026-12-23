@@ -49,7 +49,8 @@ describe("Cloudflare Worker handler", () => {
     const r = await handle(req("/api/translate", { method: "POST", body: { word: "escalator" } }));
     const body = await r.json() as any;
     expect(body.found).toBe(false);
-    expect(body.meaningAr).toContain("مش موجودة");
+    expect(body.lookupFailed).toBe(true);
+    expect(body.meaningAr).toContain("مش متاح");
   });
 
   it("health + catalogue + honest 404", async () => {

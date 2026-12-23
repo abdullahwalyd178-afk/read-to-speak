@@ -124,7 +124,7 @@ export function createApp(store: StateRepository, opts: AppOptions = {}) {
       return err(res, out.error === "not_found" ? 404 : 502,
         out.error === "not_found" ? "الكلمة مش موجودة في القاموس الأونلاين." : "القاموس الأونلاين مش متاح دلوقتي، جرّب تاني.",
         out.error === "not_found" ? "DICT_NOT_FOUND" : "DICT_UNAVAILABLE");
-    res.json({ entry: out.entry, cached: out.cached, provider: "dictionaryapi.dev" });
+    res.json({ entry: out.entry, cached: out.cached, provider: out.entry.provider ?? "online" });
   });
   app.post("/api/translate", rateLimit, async (req, res) => {
     try {
@@ -140,7 +140,13 @@ export function createApp(store: StateRepository, opts: AppOptions = {}) {
       put: async (k, v) => { dictCache.set(k, v); },
     });
     if (!("error" in online) && online.entry.meaningAr)
-      return res.json({ word, found: true, meaningAr: online.entry.meaningAr });
+      return res.json({ word, found: true, meaningAr: online.entry.meaningAr, provider: online.entry.provider ?? "online" });
+    /* A provider outage is not a missing word: say which one happened. */
+    if ("error" in online && online.error === "unavailable")
+      return res.json({
+        word, found: false, lookupFailed: true,
+        meaningAr: "القاموس الأونلاين مش متاح دلوقتي — الكلمة نفسها مش غلط، جرّب تاني بعد شوية.",
+      });
     res.json({ word, found: false, meaningAr: "مش موجودة في القاموس المدمج — احفظها واسأل عنها في درسك." });
     } catch {
       /* A rejected upstream promise must still answer, never hang the request. */

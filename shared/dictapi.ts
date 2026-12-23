@@ -15,6 +15,7 @@ export interface OnlineMeaning {
 export interface OnlineEntry {
   word: string; phonetic?: string; audio?: string;
   meanings: OnlineMeaning[]; meaningAr?: string; source: "online";
+  provider?: "wiktionary" | "dictionaryapi";
 }
 export type FetchFn = (url: string, init?: any) => Promise<any>;
 
@@ -80,16 +81,77 @@ export type OnlineResult =
   | { ok: true; entry: OnlineEntry }
   | { ok: false; reason: "not_found" | "unavailable" };
 
+/** Wiktionary definitions carry inline HTML links; the UI wants plain text. */
+function stripHtml(s: string): string {
+  return String(s ?? "")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ").trim();
+}
+
+/** Wiktionary REST: { en: [ { partOfSpeech, definitions: [ { definition, examples } ] } ] } */
+export function parseWiktionary(data: any, word: string): OnlineEntry | null {
+  const groups = Array.isArray(data?.en)
+    ? data.en
+    : (Object.values(data ?? {}).find(Array.isArray) as any[]) ?? [];
+  const meanings: OnlineMeaning[] = [];
+  for (const g of groups.slice(0, 3)) {
+    const defs = (Array.isArray(g?.definitions) ? g.definitions : []).slice(0, 4).map((d: any) => ({
+      definition: stripHtml(d?.definition),
+      example: stripHtml(d?.parsedExamples?.[0]?.example ?? d?.examples?.[0] ?? "") || undefined,
+      synonyms: [], antonyms: [],
+    })).filter((d: any) => d.definition);
+    if (defs.length) meanings.push({ partOfSpeech: String(g?.partOfSpeech ?? ""), definitions: defs, synonyms: [], antonyms: [] });
+  }
+  if (!meanings.length) return null;
+  return { word: word.toLowerCase(), meanings, source: "online", provider: "wiktionary" };
+}
+
+interface OnlineProvider {
+  name: "wiktionary" | "dictionaryapi";
+  url: (word: string) => string;
+  parse: (data: any, word: string) => OnlineEntry | null;
+}
+
+/** Providers are tried in order. A blocked, throttled or malformed provider is
+ *  skipped, not fatal: the next one still answers. Only when every provider
+ *  fails do we report "unavailable", and a clean 404 from any provider means
+ *  the word really is missing. */
+export const ONLINE_PROVIDERS: OnlineProvider[] = [
+  {
+    name: "wiktionary",
+    url: (w) => `https://en.wiktionary.org/api/rest_v1/page/definition/${encodeURIComponent(w)}`,
+    parse: parseWiktionary,
+  },
+  {
+    name: "dictionaryapi",
+    url: (w) => `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(w)}`,
+    parse: (data, w) => {
+      const e = parseDictionaryApi(data);
+      return e ? { ...e, word: e.word || w.toLowerCase(), provider: "dictionaryapi" } : null;
+    },
+  },
+];
+
+async function fetchEntry(word: string, fetchFn: FetchFn): Promise<OnlineResult> {
+  let sawNotFound = false;
+  for (const provider of ONLINE_PROVIDERS) {
+    let res: any;
+    try { res = await fetchFn(provider.url(word)); } catch { continue; }
+    if (res?.status === 404) { sawNotFound = true; continue; }
+    if (!res?.ok) continue;
+    let entry: OnlineEntry | null = null;
+    try { entry = provider.parse(await res.json(), word); } catch { /* malformed payload */ }
+    if (entry) return { ok: true, entry };
+  }
+  return { ok: false, reason: sawNotFound ? "not_found" : "unavailable" };
+}
+
 export async function lookupOnline(word: string, fetchFn: FetchFn, localMeaningAr?: string): Promise<OnlineResult> {
-  let res: any;
-  try {
-    res = await fetchFn(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`);
-  } catch { return { ok: false, reason: "unavailable" }; }
-  if (res.status === 404) return { ok: false, reason: "not_found" };
-  if (!res.ok) return { ok: false, reason: "unavailable" };
-  let entry: OnlineEntry | null = null;
-  try { entry = parseDictionaryApi(await res.json()); } catch { /* malformed */ }
-  if (!entry) return { ok: false, reason: "unavailable" };
+  const found = await fetchEntry(word, fetchFn);
+  if (!found.ok) return found;
+  const entry = found.entry;
   entry.meaningAr = localMeaningAr ?? (await translateText(entry.word, "en", "ar", fetchFn)) ?? undefined;
   return { ok: true, entry };
 }

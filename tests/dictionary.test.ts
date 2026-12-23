@@ -60,7 +60,7 @@ describe("قاموس لغة dictionary", () => {
   });
 });
 
-import { resolveDictionaryQuery, parseDictionaryApi } from "../shared/dictapi";
+import { resolveDictionaryQuery, parseDictionaryApi, parseWiktionary } from "../shared/dictapi";
 
 const DICT_OK = [{
   word: "serendipity", phonetic: "/ˌserənˈdɪpəti/",
@@ -146,5 +146,72 @@ describe("online dictionary (mocked providers)", () => {
     expect((await r2.json()).cached).toBe(true);
     expect(dictCalls).toBe(1);
     expect(map.has("dict:serendipity")).toBe(true);
+  });
+
+  /* The provider the app shipped with (dictionaryapi.dev) now answers with a
+     Cloudflare challenge, so lookups silently failed for every word outside the
+     embedded bank. Wiktionary is the primary provider now, and an outage must
+     never be reported to the user as "this word does not exist". */
+  const WIKT_OK = {
+    en: [{
+      partOfSpeech: "Adjective",
+      language: "English",
+      definitions: [{
+        definition: 'Lasting for a <a rel="mw:WikiLink" href="/wiki/short">short</a> period of time.',
+        parsedExamples: [{ example: "An ephemeral pleasure." }],
+      }],
+    }],
+  };
+
+  it("parses Wiktionary definitions and strips inline HTML", () => {
+    const e = parseWiktionary(WIKT_OK, "Ephemeral")!;
+    expect(e.word).toBe("ephemeral");
+    expect(e.provider).toBe("wiktionary");
+    expect(e.meanings[0].partOfSpeech).toBe("Adjective");
+    expect(e.meanings[0].definitions[0].definition).toBe("Lasting for a short period of time.");
+    expect(e.meanings[0].definitions[0].definition).not.toContain("<a");
+    expect(e.meanings[0].definitions[0].example).toBe("An ephemeral pleasure.");
+  });
+
+  it("falls back to dictionaryapi.dev when Wiktionary is blocked", async () => {
+    const fetchFn = async (url: string) => {
+      if (url.includes("wiktionary")) return { ok: false, status: 403, json: async () => ({}) };
+      if (url.includes("dictionaryapi")) return jsonRes(DICT_OK);
+      return jsonRes({ responseData: { translatedText: "صدفة سعيدة" } });
+    };
+    const out: any = await resolveDictionaryQuery("serendipity", fetchFn);
+    expect(out.entry.provider).toBe("dictionaryapi");
+    expect(out.entry.meaningAr).toBe("صدفة سعيدة");
+  });
+
+  it("reports an outage as an outage, not as a missing word", async () => {
+    const blocked = async () => ({ ok: false, status: 403, json: async () => ({}) });
+    const out: any = await resolveDictionaryQuery("ephemeral", blocked);
+    expect(out.error).toBe("unavailable");
+
+    const kv: KVLike = { get: async () => null, put: async () => {} };
+    const handle = createWorkerHandler({ kv, fetchFn: blocked as any });
+    const headers = { "x-anon-id": "88888888-8888-4888-8888-888888888888" };
+    const r = await handle(new Request("https://x/api/translate", {
+      method: "POST", headers, body: JSON.stringify({ word: "ephemeral" }),
+    }));
+    const body: any = await r.json();
+    expect(body.found).toBe(false);
+    expect(body.lookupFailed).toBe(true);
+    expect(body.meaningAr).toContain("مش متاح");
+    expect(body.meaningAr).not.toContain("مش موجودة في القاموس المدمج");
+  });
+
+  it("keeps the honest not-found message when every provider says 404", async () => {
+    const kv: KVLike = { get: async () => null, put: async () => {} };
+    const handle = createWorkerHandler({ kv, fetchFn: (async () => jsonRes({}, 404)) as any });
+    const headers = { "x-anon-id": "99999999-9999-4999-8999-999999999999" };
+    const r = await handle(new Request("https://x/api/translate", {
+      method: "POST", headers, body: JSON.stringify({ word: "zzzzqq" }),
+    }));
+    const body: any = await r.json();
+    expect(body.found).toBe(false);
+    expect(body.lookupFailed).toBeUndefined();
+    expect(body.meaningAr).toContain("مش موجودة في القاموس المدمج");
   });
 });

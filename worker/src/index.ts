@@ -205,7 +205,7 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
           return err(out.error === "not_found" ? 404 : 502,
             out.error === "not_found" ? "الكلمة مش موجودة في القاموس الأونلاين." : "القاموس الأونلاين مش متاح دلوقتي، جرّب تاني.",
             out.error === "not_found" ? "DICT_NOT_FOUND" : "DICT_UNAVAILABLE");
-        return json({ entry: out.entry, cached: out.cached, provider: "dictionaryapi.dev" });
+        return json({ entry: out.entry, cached: out.cached, provider: out.entry.provider ?? "online" });
       }
 
       /* C1: translate/evaluate/chat are local rule-based — always available. */
@@ -222,7 +222,15 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
         const fetchFn = opts.fetchFn ?? ((u: string, init?: any) => fetch(u, init));
         const online = await resolveDictionaryQuery(word, fetchFn, kv);
         if (!("error" in online) && online.entry.meaningAr)
-          return json({ word, found: true, meaningAr: online.entry.meaningAr });
+          return json({ word, found: true, meaningAr: online.entry.meaningAr, provider: online.entry.provider ?? "online" });
+        /* Two different failures, two different messages: a provider outage is
+           not the same thing as the word being missing, and telling a user a
+           real word does not exist is the worse of the two lies. */
+        if ("error" in online && online.error === "unavailable")
+          return json({
+            word, found: false, lookupFailed: true,
+            meaningAr: "القاموس الأونلاين مش متاح دلوقتي — الكلمة نفسها مش غلط، جرّب تاني بعد شوية.",
+          });
         return json({ word, found: false, meaningAr: "مش موجودة في القاموس المدمج — احفظها واسأل عنها في درسك." });
       }
 
