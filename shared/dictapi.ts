@@ -204,13 +204,18 @@ export async function resolveDictionaryQuery(
       word = translated.trim().toLowerCase().replace(/[^a-z' -]/g, "");
     }
   }
-  const cacheKey = `dict:${word}`;
+  /* v2: entries cached before the Arabic fix carry no meaningAr, and serving
+     them would keep the English-definition fallback alive for 30 days. */
+  const cacheKey = `dict:v2:${word}`;
   if (cache) {
     try {
       const hit = await cache.get(cacheKey);
       if (hit) {
         const parsed = JSON.parse(hit);
-        if (Date.now() - parsed.at < 30 * 24 * 3600 * 1000) return { entry: parsed.entry, cached: true };
+        /* A cached entry without its Arabic meaning is stale degradation, not an
+           answer: fall through and look the word up again. */
+        if (parsed?.entry?.meaningAr && Date.now() - parsed.at < 30 * 24 * 3600 * 1000)
+          return { entry: parsed.entry, cached: true };
       }
     } catch { /* cache is best-effort */ }
   }
@@ -218,6 +223,10 @@ export async function resolveDictionaryQuery(
   const result = await lookupOnline(word, bounded, localMeaning, translateFn);
   if (!result.ok)
     return { error: result.reason, suggestions: searchDictionary(word).suggestions.map(s => s.word) };
-  if (cache) { try { await cache.put(cacheKey, JSON.stringify({ at: Date.now(), entry: result.entry })); } catch { /* ignore */ } }
+  /* Only cache a complete answer. A definition without its Arabic meaning is
+     a degraded result, and caching it would freeze the degradation. */
+  if (cache && result.entry.meaningAr) {
+    try { await cache.put(cacheKey, JSON.stringify({ at: Date.now(), entry: result.entry })); } catch { /* ignore */ }
+  }
   return { entry: result.entry, cached: false };
 }

@@ -145,7 +145,7 @@ describe("online dictionary (mocked providers)", () => {
     const r2 = await handle(new Request("https://x/api/dictionary?q=serendipity", { headers }));
     expect((await r2.json()).cached).toBe(true);
     expect(dictCalls).toBe(1);
-    expect(map.has("dict:serendipity")).toBe(true);
+    expect(map.has("dict:v2:serendipity")).toBe(true);
   });
 
   /* The provider the app shipped with (dictionaryapi.dev) now answers with a
@@ -214,6 +214,30 @@ describe("online dictionary (mocked providers)", () => {
     expect(body.lookupFailed).toBe(true);
     expect(body.meaningAr).toContain("مش متاح");
     expect(body.meaningAr).not.toContain("مش موجودة في القاموس المدمج");
+  });
+
+  it("never serves or stores a cached entry that has no Arabic meaning", async () => {
+    const store = new Map<string, string>();
+    const cache = { get: async (k: string) => store.get(k) ?? null, put: async (k: string, v: string) => { store.set(k, v); } };
+    // An entry cached by the old code: definition, no Arabic.
+    store.set("dict:v2:ephemeral", JSON.stringify({ at: Date.now(), entry: { word: "ephemeral", meanings: [{ partOfSpeech: "Adjective", definitions: [{ definition: "short-lived", synonyms: [], antonyms: [] }], synonyms: [], antonyms: [] }], source: "online" } }));
+    const fetchFn = async (url: string) => {
+      if (url.includes("wiktionary")) return jsonRes(WIKT_OK);
+      return jsonRes({ responseData: { translatedText: "عابر" } });
+    };
+    const out: any = await resolveDictionaryQuery("ephemeral", fetchFn, cache);
+    expect(out.entry.meaningAr).toBe("عابر");
+    expect(JSON.parse(store.get("dict:v2:ephemeral")!).entry.meaningAr).toBe("عابر");
+
+    // A lookup that still ends without Arabic must not be written to the cache.
+    const store2 = new Map<string, string>();
+    const cache2 = { get: async (k: string) => store2.get(k) ?? null, put: async (k: string, v: string) => { store2.set(k, v); } };
+    const noArabic = async (url: string) => {
+      if (url.includes("wiktionary")) return jsonRes(WIKT_OK);
+      return { ok: false, status: 503, json: async () => ({}) };
+    };
+    await resolveDictionaryQuery("ephemeral", noArabic, cache2);
+    expect(store2.has("dict:v2:ephemeral")).toBe(false);
   });
 
   it("counts AI lookups per day and stops at the guard instead of burning the allowance", async () => {
