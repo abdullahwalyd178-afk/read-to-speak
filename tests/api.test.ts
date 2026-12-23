@@ -121,8 +121,15 @@ describe("API", () => {
   });
 
   it("C1: prototype keys are not dictionary words", async () => {
-    for (const word of ["constructor", "toString", "hasOwnProperty"]) {
-      const r = await request(app).post("/api/translate").send({ word });
+    // Offline on purpose: the online dictionary answers real English words like
+    // "constructor", so a networked app would make this test depend on the internet
+    // rather than on the prototype guard it is meant to check.
+    const offline = async () => {
+      throw new Error("offline");
+    };
+    const local = createApp(new MemoryStore(), { fetchFn: offline as any });
+    for (const word of ["constructor", "toString", "hasOwnProperty", "valueOf", "__proto__"]) {
+      const r = await request(local).post("/api/translate").send({ word });
       expect(r.status).toBe(200);
       expect(r.body.found).toBe(false);
       expect(r.body.meaningAr).toContain("مش موجودة");
