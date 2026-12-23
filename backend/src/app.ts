@@ -141,6 +141,14 @@ export function createApp(store: StateRepository, opts: AppOptions = {}) {
     });
     if (!("error" in online) && online.entry.meaningAr)
       return res.json({ word, found: true, meaningAr: online.entry.meaningAr, provider: online.entry.provider ?? "online" });
+    if (!("error" in online)) {
+      const def = online.entry.meanings?.[0]?.definitions?.[0]?.definition ?? "";
+      return res.json({
+        word, found: true, meaningArMissing: true, definitionEn: def,
+        provider: online.entry.provider ?? "online",
+        meaningAr: def ? `الكلمة موجودة، والتعريف بالإنجليزي: ${def}` : "الكلمة موجودة، بس مفيش معنى عربي جاهز ليها.",
+      });
+    }
     /* A provider outage is not a missing word: say which one happened. */
     if ("error" in online && online.error === "unavailable")
       return res.json({

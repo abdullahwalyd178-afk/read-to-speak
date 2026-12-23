@@ -226,6 +226,17 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
         /* Two different failures, two different messages: a provider outage is
            not the same thing as the word being missing, and telling a user a
            real word does not exist is the worse of the two lies. */
+        if (!("error" in online)) {
+          /* The word was found but no Arabic meaning came back. Saying it is
+             "not in the dictionary" would be false, so hand over the English
+             definition and say plainly what is missing. */
+          const def = online.entry.meanings?.[0]?.definitions?.[0]?.definition ?? "";
+          return json({
+            word, found: true, meaningArMissing: true, definitionEn: def,
+            provider: online.entry.provider ?? "online",
+            meaningAr: def ? `الكلمة موجودة، والتعريف بالإنجليزي: ${def}` : "الكلمة موجودة، بس مفيش معنى عربي جاهز ليها.",
+          });
+        }
         if ("error" in online && online.error === "unavailable")
           return json({
             word, found: false, lookupFailed: true,

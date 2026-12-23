@@ -216,6 +216,26 @@ describe("online dictionary (mocked providers)", () => {
     expect(body.meaningAr).not.toContain("مش موجودة في القاموس المدمج");
   });
 
+  it("returns the English definition, not a fake not-found, when the Arabic leg fails", async () => {
+    const fetchFn = async (url: string) => {
+      if (url.includes("wiktionary")) return jsonRes(WIKT_OK);
+      // Both Arabic translation providers are down.
+      return { ok: false, status: 503, json: async () => ({}) };
+    };
+    const kv: KVLike = { get: async () => null, put: async () => {} };
+    const handle = createWorkerHandler({ kv, fetchFn: fetchFn as any });
+    const headers = { "x-anon-id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
+    const r = await handle(new Request("https://x/api/translate", {
+      method: "POST", headers, body: JSON.stringify({ word: "ephemeral" }),
+    }));
+    const body: any = await r.json();
+    expect(body.found).toBe(true);
+    expect(body.meaningArMissing).toBe(true);
+    expect(body.definitionEn).toContain("short period of time");
+    expect(body.meaningAr).toContain("التعريف بالإنجليزي");
+    expect(body.meaningAr).not.toContain("مش موجودة في القاموس المدمج");
+  });
+
   it("keeps the honest not-found message when every provider says 404", async () => {
     const kv: KVLike = { get: async () => null, put: async () => {} };
     const handle = createWorkerHandler({ kv, fetchFn: (async () => jsonRes({}, 404)) as any });
