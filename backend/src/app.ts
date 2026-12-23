@@ -8,6 +8,7 @@ import {
 } from "../../shared/logic.js";
 import type { StateRepository } from "./store.js";
 import { resolveDictionaryQuery, type FetchFn } from "../../shared/dictapi.js";
+import { DICT_ENTRIES } from "../../shared/dictionary.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -42,6 +43,10 @@ export function isOriginAllowed(origin: string | undefined, env: NodeJS.ProcessE
   if (env.NODE_ENV !== "production" && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return true;
   return false;
 }
+
+/* Aggregated dictionary (every vocab bank) with the 52-word map as fallback. */
+const TRANSLATE_MAP = new Map(DICT_ENTRIES.map((e) => [e.word.toLowerCase(), e.meaningAr]));
+const translateLookup = (w: string) => TRANSLATE_MAP.get(w);
 
 export function createApp(store: StateRepository, opts: AppOptions = {}) {
   const app = express();
@@ -126,7 +131,7 @@ export function createApp(store: StateRepository, opts: AppOptions = {}) {
     if (!v.ok) return err(res, 400, v.error!);
     const word = v.value.toLowerCase().replace(/[^a-z'-]/g, "");
     if (!word) return err(res, 400, "اكتب كلمة إنجليزية عشان أجيب معناها.");
-    const meaningAr = DICTIONARY[word];
+    const meaningAr = translateLookup(word) ?? DICTIONARY[word];
     res.json({ word, found: Boolean(meaningAr), meaningAr: meaningAr ?? "مش موجودة في القاموس المدمج — احفظها واسأل عنها في درسك." });
   });
 

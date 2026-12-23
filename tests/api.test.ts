@@ -105,6 +105,21 @@ describe("API", () => {
     expect(unknown.body.meaningAr).toContain("القاموس");
   });
 
+  it("C1: translate also resolves words that only exist in the aggregated dictionary", async () => {
+    // "corner" and "borrow" come from the situations bank and the core list,
+    // not from the 52-word built-in map; tapping them in a lesson used to fail.
+    for (const word of ["corner", "borrow"]) {
+      const r = await request(app).post("/api/translate").send({ word });
+      expect(r.status).toBe(200);
+      expect(r.body.found).toBe(true);
+      expect(r.body.meaningAr).toBeTruthy();
+      expect(r.body.meaningAr).not.toContain("مش موجودة");
+    }
+    // The fallback message still appears for a word nothing knows.
+    const nope = await request(app).post("/api/translate").send({ word: "zzqqxx" });
+    expect(nope.body.found).toBe(false);
+  });
+
   it("C1: rate limiter returns 429 with retryAfter", async () => {
     const limited = createApp(new MemoryStore(), { rateLimit: { max: 2, windowMs: 60_000 } });
     const send = () => as(request(limited).post("/api/chat"))
