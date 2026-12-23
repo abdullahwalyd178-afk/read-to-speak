@@ -215,8 +215,15 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
         if (!v.ok) return err(400, v.error!);
         const word = v.value.toLowerCase().replace(/[^a-z'-]/g, "");
         if (!word) return err(400, "اكتب كلمة إنجليزية عشان أجيب معناها.");
-        const meaningAr = TRANSLATE_MAP.get(word) ?? DICTIONARY[word];
-        return json({ word, found: Boolean(meaningAr), meaningAr: meaningAr ?? "مش موجودة في القاموس المدمج — احفظها واسأل عنها في درسك." });
+        const local = TRANSLATE_MAP.get(word) ?? DICTIONARY[word];
+        if (local) return json({ word, found: true, meaningAr: local });
+        /* Not in any local bank: ask the same online dictionary the dictionary
+           screen uses, and keep the honest message when that fails too. */
+        const fetchFn = opts.fetchFn ?? ((u: string, init?: any) => fetch(u, init));
+        const online = await resolveDictionaryQuery(word, fetchFn, kv);
+        if (!("error" in online) && online.entry.meaningAr)
+          return json({ word, found: true, meaningAr: online.entry.meaningAr });
+        return json({ word, found: false, meaningAr: "مش موجودة في القاموس المدمج — احفظها واسأل عنها في درسك." });
       }
 
       if (method === "POST" && path === "/api/vocab") {

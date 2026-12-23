@@ -126,13 +126,21 @@ export function createApp(store: StateRepository, opts: AppOptions = {}) {
         out.error === "not_found" ? "DICT_NOT_FOUND" : "DICT_UNAVAILABLE");
     res.json({ entry: out.entry, cached: out.cached, provider: "dictionaryapi.dev" });
   });
-  app.post("/api/translate", rateLimit, (req, res) => {
+  app.post("/api/translate", rateLimit, async (req, res) => {
     const v = validateText(req.body?.word, 60);
     if (!v.ok) return err(res, 400, v.error!);
     const word = v.value.toLowerCase().replace(/[^a-z'-]/g, "");
     if (!word) return err(res, 400, "اكتب كلمة إنجليزية عشان أجيب معناها.");
-    const meaningAr = translateLookup(word) ?? DICTIONARY[word];
-    res.json({ word, found: Boolean(meaningAr), meaningAr: meaningAr ?? "مش موجودة في القاموس المدمج — احفظها واسأل عنها في درسك." });
+    const local = translateLookup(word) ?? DICTIONARY[word];
+    if (local) return res.json({ word, found: true, meaningAr: local });
+    const fetchFn = opts.fetchFn ?? ((u: string, init?: any) => fetch(u, init));
+    const online = await resolveDictionaryQuery(word, fetchFn, {
+      get: async k => dictCache.get(k) ?? null,
+      put: async (k, v) => { dictCache.set(k, v); },
+    });
+    if (!("error" in online) && online.entry.meaningAr)
+      return res.json({ word, found: true, meaningAr: online.entry.meaningAr });
+    res.json({ word, found: false, meaningAr: "مش موجودة في القاموس المدمج — احفظها واسأل عنها في درسك." });
   });
 
   app.post("/api/vocab", (req, res) => {

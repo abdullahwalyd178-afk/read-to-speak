@@ -8,6 +8,15 @@ describe("قاموس لغة dictionary", () => {
     const sources = new Set(DICT_ENTRIES.map(e => e.source.split(":")[0]));
     expect(sources.size).toBeGreaterThanOrEqual(5);
   });
+  it("has no duplicate headwords, so a translate lookup can never pick the wrong meaning", () => {
+    const words = DICT_ENTRIES.map(e => e.word.toLowerCase());
+    const dupes = words.filter((w, i) => words.indexOf(w) !== i);
+    expect(dupes).toEqual([]);
+    // The one wording difference between banks ("significant") must still be a single entry.
+    const significant = DICT_ENTRIES.filter(e => e.word === "significant");
+    expect(significant.length).toBe(1);
+  });
+
   it("English search: exact first, then prefix matches", () => {
     const { results } = searchDictionary("routine");
     expect(results[0].word).toBe("routine");
