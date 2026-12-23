@@ -276,6 +276,29 @@ describe("online dictionary (mocked providers)", () => {
     expect(body.meaningAr).not.toContain("مش موجودة في القاموس المدمج");
   });
 
+  it("a provider that timed out or was refused can never turn into not_found", async () => {
+    // Wiktionary 404s, dictionaryapi is refused (403): the word is unknown, not missing.
+    const mixed = async (url: string) => {
+      if (url.includes("wiktionary")) return jsonRes({}, 404);
+      return { ok: false, status: 403, json: async () => ({}) };
+    };
+    const out: any = await resolveDictionaryQuery("quixotic", mixed);
+    expect(out.error).toBe("unavailable");
+
+    // A timeout on one provider and a 404 on the other is still an outage.
+    const timedOut = async (url: string) => {
+      if (url.includes("wiktionary")) throw new Error("timeout");
+      return jsonRes({}, 404);
+    };
+    const out2: any = await resolveDictionaryQuery("quixotic", timedOut);
+    expect(out2.error).toBe("unavailable");
+
+    // Only every provider answering a clean 404 means the word is missing.
+    const both404 = async () => jsonRes({}, 404);
+    const out3: any = await resolveDictionaryQuery("zzzzqq", both404);
+    expect(out3.error).toBe("not_found");
+  });
+
   it("keeps the honest not-found message when every provider says 404", async () => {
     const kv: KVLike = { get: async () => null, put: async () => {} };
     const handle = createWorkerHandler({ kv, fetchFn: (async () => jsonRes({}, 404)) as any });

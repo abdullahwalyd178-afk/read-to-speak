@@ -144,15 +144,23 @@ export const ONLINE_PROVIDERS: OnlineProvider[] = [
 
 async function fetchEntry(word: string, fetchFn: FetchFn): Promise<OnlineResult> {
   let sawNotFound = false;
+  let sawSkipped = false;
   for (const provider of ONLINE_PROVIDERS) {
     let res: any;
-    try { res = await fetchFn(provider.url(word), { headers: PROVIDER_HEADERS }); } catch { continue; }
+    try { res = await fetchFn(provider.url(word), { headers: PROVIDER_HEADERS }); }
+    catch { sawSkipped = true; continue; }
     if (res?.status === 404) { sawNotFound = true; continue; }
-    if (!res?.ok) continue;
+    if (!res?.ok) { sawSkipped = true; continue; }
     let entry: OnlineEntry | null = null;
     try { entry = provider.parse(await res.json(), word); } catch { /* malformed payload */ }
     if (entry) return { ok: true, entry };
+    sawSkipped = true;
   }
+  /* A provider that timed out, was refused or returned garbage proves nothing
+     about the word. Only a clean 404 from every provider means "not found";
+     anything else is an outage, because calling a real word missing is worse
+     than admitting the lookup failed. */
+  if (sawSkipped) return { ok: false, reason: "unavailable" };
   return { ok: false, reason: sawNotFound ? "not_found" : "unavailable" };
 }
 
