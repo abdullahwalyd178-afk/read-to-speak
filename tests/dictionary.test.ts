@@ -70,6 +70,17 @@ const DICT_OK = [{
 }];
 const jsonRes = (body: any, status = 200) => ({ ok: status < 300, status, json: async () => body });
 
+describe("online dictionary timeout", () => {
+  it("a hanging provider degrades to unavailable instead of hanging the request", async () => {
+    const hang: any = () => new Promise(() => { /* never settles */ });
+    const started = Date.now();
+    const out = await resolveDictionaryQuery("escalator", hang, undefined, 30);
+    expect("error" in out).toBe(true);
+    expect((out as any).error).toBe("unavailable");
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+});
+
 describe("online dictionary (mocked providers)", () => {
   it("parses dictionaryapi.dev payload", () => {
     const e = parseDictionaryApi(DICT_OK)!;
