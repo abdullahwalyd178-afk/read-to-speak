@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { searchDictionary, DICT_ENTRIES } from "../shared/dictionary";
-import { createWorkerHandler, type KVLike } from "../worker/src/index";
+import { createWorkerHandler, createAiTranslate, AI_DAILY_LIMIT, type KVLike } from "../worker/src/index";
 
 describe("قاموس لغة dictionary", () => {
   it("aggregates all banks into a broad offline dictionary", () => {
@@ -214,6 +214,28 @@ describe("online dictionary (mocked providers)", () => {
     expect(body.lookupFailed).toBe(true);
     expect(body.meaningAr).toContain("مش متاح");
     expect(body.meaningAr).not.toContain("مش موجودة في القاموس المدمج");
+  });
+
+  it("counts AI lookups per day and stops at the guard instead of burning the allowance", async () => {
+    const map = new Map<string, string>();
+    const kv: KVLike = { get: async k => map.get(k) ?? null, put: async (k, v) => { map.set(k, v); } };
+    let calls = 0;
+    const ai = { run: async () => { calls++; return { response: "مؤقت" }; } };
+    const day = () => new Date("2026-12-23T10:00:00Z");
+
+    const translate = createAiTranslate(ai, kv, 2, day);
+    expect(await translate("ephemeral", "en", "ar")).toBe("مؤقت");
+    expect(await translate("quixotic", "en", "ar")).toBe("مؤقت");
+    // Third lookup the same day is past the guard: no model call, no Arabic.
+    expect(await translate("ubiquitous", "en", "ar")).toBeNull();
+    expect(calls).toBe(2);
+    expect(map.get("ai:count:2026-12-23")).toBe("2");
+
+    // A new day starts a fresh budget.
+    const nextDay = createAiTranslate(ai, kv, 2, () => new Date("2026-12-24T00:05:00Z"));
+    expect(await nextDay("ameliorate", "en", "ar")).toBe("مؤقت");
+    expect(calls).toBe(3);
+    expect(AI_DAILY_LIMIT).toBeGreaterThan(100);
   });
 
   it("uses the Workers AI translate function first and returns a real Arabic meaning", async () => {
