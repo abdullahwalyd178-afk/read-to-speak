@@ -18,6 +18,20 @@ export interface OnlineEntry {
 }
 export type FetchFn = (url: string, init?: any) => Promise<any>;
 
+/** Upstream lookups must never hang a request: every provider call is bounded.
+ *  A slow or dead provider degrades to the honest "unavailable" path instead. */
+export const LOOKUP_TIMEOUT_MS = 4000;
+
+export function withLookupTimeout(fetchFn: FetchFn, ms = LOOKUP_TIMEOUT_MS): FetchFn {
+  return async (url: string, init?: any) => {
+    const signal = typeof AbortSignal !== "undefined" && typeof (AbortSignal as any).timeout === "function"
+      ? (AbortSignal as any).timeout(ms)
+      : undefined;
+    const race = new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), ms));
+    return Promise.race([fetchFn(url, { ...(init ?? {}), ...(signal ? { signal } : {}) }), race]);
+  };
+}
+
 export function parseDictionaryApi(data: any): OnlineEntry | null {
   const first = Array.isArray(data) ? data[0] : null;
   if (!first?.word) return null;
@@ -87,8 +101,9 @@ export interface DictCache { get(key: string): Promise<string | null>; put(key: 
 /** Full query resolution: Arabic -> translate to EN -> online lookup;
  *  English -> online lookup with local meaning preferred. Cached 30 days. */
 export async function resolveDictionaryQuery(
-  query: string, fetchFn: FetchFn, cache?: DictCache,
+  query: string, fetchFn: FetchFn, cache?: DictCache, timeoutMs = LOOKUP_TIMEOUT_MS,
 ): Promise<{ entry: OnlineEntry; cached: boolean } | { error: "not_found" | "unavailable"; suggestions: string[] }> {
+  const bounded = withLookupTimeout(fetchFn, timeoutMs);
   const q = query.trim().toLowerCase();
   const isAr = /[\u0600-\u06FF]/.test(q);
   let word = q;
@@ -96,7 +111,7 @@ export async function resolveDictionaryQuery(
     const local = searchDictionary(q).results[0];
     if (local) word = local.word;
     else {
-      const translated = await translateText(q, "ar", "en", fetchFn);
+      const translated = await translateText(q, "ar", "en", bounded);
       if (!translated) return { error: "unavailable", suggestions: searchDictionary(q).suggestions.map(s => s.word) };
       word = translated.trim().toLowerCase().replace(/[^a-z' -]/g, "");
     }
@@ -112,7 +127,7 @@ export async function resolveDictionaryQuery(
     } catch { /* cache is best-effort */ }
   }
   const localMeaning = searchDictionary(word).results.find(r => r.word === word)?.meaningAr;
-  const result = await lookupOnline(word, fetchFn, localMeaning);
+  const result = await lookupOnline(word, bounded, localMeaning);
   if (!result.ok)
     return { error: result.reason, suggestions: searchDictionary(word).suggestions.map(s => s.word) };
   if (cache) { try { await cache.put(cacheKey, JSON.stringify({ at: Date.now(), entry: result.entry })); } catch { /* ignore */ } }

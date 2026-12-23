@@ -12,13 +12,19 @@
  * wrangler.toml sets run_worker_first for /api/* and SPA fallback for the rest.
  */
 import { BOOKS, LESSONS, DICTIONARY } from "../../shared/content.js";
+import { DICT_ENTRIES } from "../../shared/dictionary.js";
 import { GRAMMAR_DRILLS, PHRASALS, IDIOMS, ACADEMIC, IELTS, WRITING_TASKS } from "../../shared/practice.js";
 import {
   validateText, validateEnglishAnswer, correctAnswer, bandEstimate,
   scheduleReview, scoreLesson, ACHIEVEMENTS, streak,
 } from "../../shared/logic.js";
 import { defaultState, type UserState } from "../../shared/types.js";
+
 import { resolveDictionaryQuery, type FetchFn } from "../../shared/dictapi.js";
+
+/* One lookup table for word meanings: the aggregated dictionary (every vocab
+ * bank in the app) wins, the 52-word built-in map stays as the fallback. */
+const TRANSLATE_MAP = new Map(DICT_ENTRIES.map((e) => [e.word.toLowerCase(), e.meaningAr]));
 
 /* Minimal structural types — avoids a @cloudflare/workers-types dependency. */
 export interface KVLike {
@@ -209,8 +215,15 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
         if (!v.ok) return err(400, v.error!);
         const word = v.value.toLowerCase().replace(/[^a-z'-]/g, "");
         if (!word) return err(400, "اكتب كلمة إنجليزية عشان أجيب معناها.");
-        const meaningAr = DICTIONARY[word];
-        return json({ word, found: Boolean(meaningAr), meaningAr: meaningAr ?? "مش موجودة في القاموس المدمج — احفظها واسأل عنها في درسك." });
+        const local = TRANSLATE_MAP.get(word) ?? (Object.hasOwn(DICTIONARY, word) ? DICTIONARY[word] : undefined);
+        if (local) return json({ word, found: true, meaningAr: local });
+        /* Not in any local bank: ask the same online dictionary the dictionary
+           screen uses, and keep the honest message when that fails too. */
+        const fetchFn = opts.fetchFn ?? ((u: string, init?: any) => fetch(u, init));
+        const online = await resolveDictionaryQuery(word, fetchFn, kv);
+        if (!("error" in online) && online.entry.meaningAr)
+          return json({ word, found: true, meaningAr: online.entry.meaningAr });
+        return json({ word, found: false, meaningAr: "مش موجودة في القاموس المدمج — احفظها واسأل عنها في درسك." });
       }
 
       if (method === "POST" && path === "/api/vocab") {

@@ -24,6 +24,34 @@ function req(path: string, init: { method?: string; uid?: string; body?: unknown
 }
 
 describe("Cloudflare Worker handler", () => {
+  it("translate falls back to the online dictionary when no local bank has the word", async () => {
+    const okFetch = async (u: string) => {
+      if (u.includes("dictionaryapi.dev"))
+        return new Response(JSON.stringify([{
+          word: "escalator", phonetic: "/ˈeskəleɪtə/",
+          meanings: [{ partOfSpeech: "noun", definitions: [{ definition: "A moving staircase." }] }],
+        }]), { status: 200, headers: { "content-type": "application/json" } });
+      // Translation endpoint: the Arabic gloss for the online entry.
+      return new Response(JSON.stringify({ responseData: { translatedText: "سلم متحرك" } }),
+        { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const handle = createWorkerHandler({ kv: new FakeKV() as any, fetchFn: okFetch as any });
+    const r = await handle(req("/api/translate", { method: "POST", body: { word: "escalator" } }));
+    const body = await r.json() as any;
+    expect(r.status).toBe(200);
+    expect(body.found).toBe(true);
+    expect(body.meaningAr).toBeTruthy();
+  });
+
+  it("translate stays honest when the online dictionary is unavailable", async () => {
+    const badFetch = async () => { throw new Error("offline"); };
+    const handle = createWorkerHandler({ kv: new FakeKV() as any, fetchFn: badFetch as any });
+    const r = await handle(req("/api/translate", { method: "POST", body: { word: "escalator" } }));
+    const body = await r.json() as any;
+    expect(body.found).toBe(false);
+    expect(body.meaningAr).toContain("مش موجودة");
+  });
+
   it("health + catalogue + honest 404", async () => {
     const handle = createWorkerHandler({ kv: new FakeKV() });
     const health = await handle(req("/api/health"));
