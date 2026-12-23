@@ -26,3 +26,8 @@ ALLOWED_ORIGINS = "https://read-to-speak.majlis-chat-sgo7.workers.dev"
 
 [observability]
 enabled = true
+
+# Arabic translation runs on this account's Workers AI binding: the free HTTP
+# translation endpoints all refuse Cloudflare's egress (403/429/timeout).
+[ai]
+binding = "AI"

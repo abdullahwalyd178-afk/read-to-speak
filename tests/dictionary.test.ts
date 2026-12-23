@@ -216,6 +216,46 @@ describe("online dictionary (mocked providers)", () => {
     expect(body.meaningAr).not.toContain("مش موجودة في القاموس المدمج");
   });
 
+  it("uses the Workers AI translate function first and returns a real Arabic meaning", async () => {
+    const fetchFn = async (url: string) => {
+      if (url.includes("wiktionary")) return jsonRes(WIKT_OK);
+      throw new Error("the HTTP translation providers must not be called when AI answers");
+    };
+    const kv: KVLike = { get: async () => null, put: async () => {} };
+    const handle = createWorkerHandler({
+      kv, fetchFn: fetchFn as any,
+      translateFn: async (text: string) => (text === "ephemeral" ? "مؤقت" : null),
+    });
+    const headers = { "x-anon-id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" };
+    const r = await handle(new Request("https://x/api/translate", {
+      method: "POST", headers, body: JSON.stringify({ word: "ephemeral" }),
+    }));
+    const body: any = await r.json();
+    expect(body.found).toBe(true);
+    expect(body.meaningAr).toBe("مؤقت");
+    expect(body.meaningArMissing).toBeUndefined();
+  });
+
+  it("falls back to the HTTP providers when the AI translation returns nothing usable", async () => {
+    const fetchFn = async (url: string) => {
+      if (url.includes("wiktionary")) return jsonRes(WIKT_OK);
+      if (url.includes("mymemory")) return jsonRes({ responseData: { translatedText: "عابر" } });
+      throw new Error(url);
+    };
+    const kv: KVLike = { get: async () => null, put: async () => {} };
+    const handle = createWorkerHandler({
+      kv, fetchFn: fetchFn as any,
+      translateFn: async () => null,
+    });
+    const headers = { "x-anon-id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc" };
+    const r = await handle(new Request("https://x/api/translate", {
+      method: "POST", headers, body: JSON.stringify({ word: "ephemeral" }),
+    }));
+    const body: any = await r.json();
+    expect(body.found).toBe(true);
+    expect(body.meaningAr).toBe("عابر");
+  });
+
   it("returns the English definition, not a fake not-found, when the Arabic leg fails", async () => {
     const fetchFn = async (url: string) => {
       if (url.includes("wiktionary")) return jsonRes(WIKT_OK);
