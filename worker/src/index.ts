@@ -215,7 +215,7 @@ export function createWorkerHandler(opts: WorkerOptions = {}) {
         if (!v.ok) return err(400, v.error!);
         const word = v.value.toLowerCase().replace(/[^a-z'-]/g, "");
         if (!word) return err(400, "اكتب كلمة إنجليزية عشان أجيب معناها.");
-        const local = TRANSLATE_MAP.get(word) ?? DICTIONARY[word];
+        const local = TRANSLATE_MAP.get(word) ?? (Object.hasOwn(DICTIONARY, word) ? DICTIONARY[word] : undefined);
         if (local) return json({ word, found: true, meaningAr: local });
         /* Not in any local bank: ask the same online dictionary the dictionary
            screen uses, and keep the honest message when that fails too. */

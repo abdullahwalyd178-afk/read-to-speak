@@ -120,6 +120,15 @@ describe("API", () => {
     expect(nope.body.found).toBe(false);
   });
 
+  it("C1: prototype keys are not dictionary words", async () => {
+    for (const word of ["constructor", "toString", "hasOwnProperty"]) {
+      const r = await request(app).post("/api/translate").send({ word });
+      expect(r.status).toBe(200);
+      expect(r.body.found).toBe(false);
+      expect(r.body.meaningAr).toContain("مش موجودة");
+    }
+  });
+
   it("C1: rate limiter returns 429 with retryAfter", async () => {
     const limited = createApp(new MemoryStore(), { rateLimit: { max: 2, windowMs: 60_000 } });
     const send = () => as(request(limited).post("/api/chat"))
